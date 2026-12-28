@@ -29,6 +29,7 @@ classifiers = [
 dependencies = ["Pillow>=10.0"]
 
 [project.optional-dependencies]
+heif = ["pillow-heif>=0.18"]  # HEIC/HEIF (iPhone photos)
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
