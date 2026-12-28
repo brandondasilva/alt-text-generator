@@ -22,7 +22,7 @@ class TestLoadEnv:
         env = load_env({})
         for key in ("host", "model", "keep_alive", "num_ctx", "num_predict", "max_chars", "attempts",
                     "timeout", "fetch_timeout", "max_mb", "max_edge", "block_private_urls",
-                    "block_local_files", "exit_zero"):
+                    "block_local_files", "exit_zero", "allow_unicode"):
             assert env[key] == DEFAULTS[key], key
         assert env["max_bytes"] == 25 * 1024 * 1024
         assert BASE_ALLOWED_EXT <= env["allowed_ext"]

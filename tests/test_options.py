@@ -131,6 +131,22 @@ class TestApplyOptions:
         assert a.model == DEFAULTS["model"]
         assert a.attempts == DEFAULTS["attempts"]
 
+    @pytest.mark.parametrize("value, expected", [
+        (True, True), ("yes", True), (1, True), ("false", False), (0, False),
+    ])
+    def test_payload_allow_unicode(self, value, expected):
+        """``allow_unicode`` accepts JSON booleans, 0/1 and on/off words."""
+        assert resolved([], {"allow_unicode": value}).allow_unicode is expected
+
+    def test_payload_allow_unicode_invalid(self):
+        """A value that isn't recognisably on or off is ``invalid_url``."""
+        with pytest.raises(ImageError, match="allow_unicode must be a boolean"):
+            resolved([], {"allow_unicode": "sometimes"})
+
+    def test_allow_unicode_defaults_off(self):
+        """Without flag, payload or environment, output is ASCII-only."""
+        assert resolved([], {}).allow_unicode is False
+
     def test_payload_dry_run(self):
         """Only a literal ``true`` in the payload turns on dry run."""
         assert resolved([], {"dry_run": True}).dry_run is True

@@ -1,6 +1,7 @@
 """End-to-end runs of the pipeline for every source type, against the local fake servers."""
 
 import base64
+import json
 
 import pytest
 
@@ -44,7 +45,7 @@ def test_output_shape_is_stable(server):
     assert set(out["effective_options"]) == {
         "max_chars", "context", "attempts", "max_edge", "num_ctx", "num_predict",
         "timeout", "fetch_timeout", "max_mb", "keep_alive", "host", "model",
-        "block_private_urls", "block_local_files", "dry_run",
+        "block_private_urls", "block_local_files", "allow_unicode", "dry_run",
     }
     assert set(out["attempts"][0]) == {
         "attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms",
@@ -420,3 +421,63 @@ def test_payload_cannot_change_host_while_blocking(server, monkeypatch):
     out = main(['{"url": "https://x.test/a.jpg", "host": "http://169.254.169.254"}'])
     assert out["error_code"] == "blocked"
     assert "host" in out["error"]
+
+
+# -------------------------------------------------------------- ASCII output -----
+
+UNICODE_REPLY = "A barista\u2019s \u201cflat white\u201d \u2014 served in a caf\u00e9\u2026"
+
+
+def test_alt_text_is_ascii_by_default(server):
+    """Smart punctuation and accents from the model become plain ASCII."""
+    server.ollama_replies = [reply(UNICODE_REPLY)]
+    out = run(server, "/photo.jpg")
+    assert out["alt_text"] == 'A barista\'s "flat white" - served in a cafe.'
+    assert out["char_count"] == len(out["alt_text"])
+    assert "plain ASCII" in server.ollama_requests[0]["prompt"]
+    assert out["effective_options"]["allow_unicode"] is False
+
+
+def test_every_output_field_is_ascii(server, tmp_path):
+    """No field of the result, errors and warnings included, contains non-ASCII text."""
+    long = "A very long caf\u00e9 description \u2014 that never fits the budget at all."
+    server.ollama_replies = [reply(long)] * 3
+    out = run(server, "/photo.jpg", "--max-chars", "20")
+    assert out["warning"]
+    assert json.dumps(out, ensure_ascii=False).isascii()
+    failed = run_source(server, str(tmp_path / "missing.jpg"))
+    assert json.dumps(failed, ensure_ascii=False).isascii()
+
+
+def test_condense_prompt_also_asks_for_ascii(server):
+    """The rewrite pass carries the same ASCII instruction."""
+    server.ollama_replies = [reply("A very long description that does not fit in forty characters."),
+                             reply("Short.")]
+    run(server, "/photo.jpg", "--max-chars", "40")
+    assert "plain ASCII" in server.ollama_requests[1]["prompt"]
+
+
+@pytest.mark.parametrize("how", ["flag", "payload", "env"])
+def test_allow_unicode(server, monkeypatch, how):
+    """``--allow-unicode``, ``"allow_unicode": true`` or ``ALT_ALLOW_UNICODE=1`` keep the text as written."""
+    server.ollama_replies = [reply(UNICODE_REPLY)]
+    if how == "flag":
+        out = run(server, "/photo.jpg", "--allow-unicode")
+    elif how == "payload":
+        out = main([f'{{"url": "{server.url("/photo.jpg")}", "allow_unicode": true}}',
+                    "--host", server.base])
+    else:
+        monkeypatch.setenv("ALT_ALLOW_UNICODE", "1")
+        out = run(server, "/photo.jpg")
+    # curly double quotes were always straightened; everything else stays as written
+    assert out["alt_text"] == 'A barista\u2019s "flat white" \u2014 served in a caf\u00e9.'
+    assert out["effective_options"]["allow_unicode"] is True
+    assert "plain ASCII" not in server.ollama_requests[0]["prompt"]
+
+
+def test_stdout_json_is_ascii_even_with_unicode_allowed(server):
+    """The printed JSON escapes non-ASCII characters, so stdout itself is always ASCII."""
+    server.ollama_replies = [reply(UNICODE_REPLY)]
+    printed = json.dumps(run(server, "/photo.jpg", "--allow-unicode"))
+    assert printed.isascii()
+    assert json.loads(printed)["alt_text"].endswith("caf\u00e9.")
