@@ -14,8 +14,13 @@ class ImageError(Exception):
 
     Codes currently in use:
 
+    * ``invalid_config``: an environment variable or the host setting can't be
+      parsed.
     * ``invalid_url``: the input is empty, malformed, or not a usable source
       (bad JSON, unsupported URL scheme, malformed ``data:`` URL).
+    * ``blocked``: refused by a security setting (a private-network URL or
+      redirect, a local file, or a payload trying to change the host), or a
+      redirect to a non-http(s) URL.
     * ``file_not_found``: a local path or ``file://`` URL points at nothing.
     * ``file_unreadable``: a local path exists but isn't a readable, non-empty
       regular file.

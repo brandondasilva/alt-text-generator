@@ -5,15 +5,16 @@ even when a later step fails:
 
 1. ``resolve_source`` works out what kind of source the input is and normalises
    it, without reading anything.
-2. ``gate_source`` applies the extension (or ``data:`` media type) gate, so
+2. ``check_source_policy`` refuses source types that have been switched off,
+   and ``gate_source`` applies the extension (or ``data:`` media type) gate, so
    clearly wrong types are rejected before any download or read.
 3. ``load_source`` reads the bytes (download, file read or decode), enforcing the
-   size cap.
+   size cap and, optionally, the private-network block for URLs.
 
 Attributes:
     SOURCE_TYPES: Every value ``ImageSource.source_type`` can take.
-    UNSUPPORTED_IMAGE_EXT: Image extensions that are rejected up front, mapped
-        to the advice shown to the user.
+    UNSUPPORTED_IMAGE_EXT: Image extensions that are rejected when no decoder
+        for them is available, mapped to the advice shown to the user.
     NON_IMAGE_EXT: Extensions that are clearly not images (video, audio,
         documents, archives) and are rejected without reading the file.
     MEDIA_TYPE_EXT: Image media types (as used in ``data:`` URLs) mapped to the
@@ -34,15 +35,19 @@ import urllib.request
 from dataclasses import dataclass
 
 from ._version import __version__
-from .config import ENV
 from .errors import ImageError, log
+from .imaging import optional_decoder_exts
+from .network import build_opener
 
 SOURCE_TYPES = ("url", "file", "data", "bytes")
 
 UNSUPPORTED_IMAGE_EXT = {
-    "heic": "HEIC/HEIF is not decodable here; export a JPEG/PNG version first.",
-    "heif": "HEIC/HEIF is not decodable here; export a JPEG/PNG version first.",
-    "avif": "AVIF is not decodable here; export a JPEG/PNG version first.",
+    "heic": "HEIC/HEIF needs the optional decoder: pip install 'alt-text-generator[heif]' "
+            "(or export a JPEG/PNG version).",
+    "heif": "HEIC/HEIF needs the optional decoder: pip install 'alt-text-generator[heif]' "
+            "(or export a JPEG/PNG version).",
+    "avif": "AVIF needs a Pillow build with AVIF support (upgrade Pillow, "
+            "or export a JPEG/PNG version).",
     "svg": "SVG is vector, not a raster photo; export a JPEG/PNG version first.",
     "ico": "ICO is not a supported photo format; export a JPEG/PNG version first.",
 }
@@ -188,7 +193,23 @@ def _ext_of(name: str) -> str | None:
     return os.path.splitext(name)[1].lower().lstrip(".") or None
 
 
-def gate_source(source: ImageSource) -> str:
+def check_source_policy(source: ImageSource, *, block_local_files: bool) -> None:
+    """Refuse a source whose type has been switched off by configuration.
+
+    Args:
+        source: The result of ``resolve_source``.
+        block_local_files: Refuse local paths and ``file://`` URLs.
+
+    Raises:
+        ImageError: ``blocked`` if the source type is switched off.
+    """
+    if block_local_files and source.source_type == "file":
+        raise ImageError(
+            "blocked", "local files are blocked (ALT_BLOCK_LOCAL_FILES); pass a URL or image data"
+        )
+
+
+def gate_source(source: ImageSource, allowed_ext: set[str]) -> str:
     """Gate 1: accept or reject a resolved source by its declared type.
 
     Web URLs and files are judged by their extension (``check_ext``), ``data:``
@@ -197,6 +218,7 @@ def gate_source(source: ImageSource) -> str:
 
     Args:
         source: The result of ``resolve_source``.
+        allowed_ext: Accepted extensions, lowercase without dots.
 
     Returns:
         ``"ok"`` if the declared type is allowed, or ``"unsniffed"`` if the file
@@ -208,8 +230,8 @@ def gate_source(source: ImageSource) -> str:
     if source.source_type == "bytes":
         return "unsniffed"
     if source.source_type == "data":
-        return check_media_type(source.media_type or "")[1]
-    return check_ext(source.declared_ext)[1]
+        return check_media_type(source.media_type or "", allowed_ext)[1]
+    return check_ext(source.declared_ext, allowed_ext)[1]
 
 
 def validate_url(raw: str) -> str:
@@ -270,17 +292,19 @@ def file_url_to_path(url: str) -> str:
     return urllib.request.url2pathname(parsed.path)
 
 
-def check_ext(ext: str | None) -> tuple[str | None, str]:
+def check_ext(ext: str | None, allowed_ext: set[str]) -> tuple[str | None, str]:
     """Judge a file type from its extension (the core of ``gate_source``).
 
-    Allowed extensions (``ENV["allowed_ext"]``) pass. Known-unsupported image
-    types and known non-image types are rejected before anything is read.
-    Anything else, including no extension at all, is left for the file signature
-    check after loading to decide.
+    Allowed extensions pass. Image types with no decoder installed, image types
+    that have a decoder but were left out of the allowlist, and known non-image
+    types are rejected before anything is read. Anything else, including no
+    extension at all, is left for the file signature check after loading to
+    decide. The pipeline also runs this on the format the signature check finds.
 
     Args:
         ext: The extension, with or without a leading dot, in any case. May be
             empty or ``None``.
+        allowed_ext: Accepted extensions, lowercase without dots.
 
     Returns:
         ``(ext, decision)``: ``ext`` is lowercase without a dot, or ``None`` if
@@ -291,8 +315,10 @@ def check_ext(ext: str | None) -> tuple[str | None, str]:
         ImageError: ``unsupported_type`` for a rejected extension.
     """
     ext = (ext or "").lower().lstrip(".")
-    if ext in ENV["allowed_ext"]:
+    if ext in allowed_ext:
         return ext, "ok"
+    if ext in optional_decoder_exts():
+        raise ImageError("unsupported_type", f".{ext} is not in the allowed formats (ALT_ALLOWED_EXT)")
     if ext in UNSUPPORTED_IMAGE_EXT:
         raise ImageError("unsupported_type", f".{ext} rejected — {UNSUPPORTED_IMAGE_EXT[ext]}")
     if ext in NON_IMAGE_EXT:
@@ -300,11 +326,37 @@ def check_ext(ext: str | None) -> tuple[str | None, str]:
     return (ext or None), "unsniffed"
 
 
-def check_media_type(media_type: str) -> tuple[str | None, str]:
+_FORMAT_ALIASES = {"jpeg": {"jpeg", "jpg"}, "jpg": {"jpeg", "jpg"},
+                   "tiff": {"tiff", "tif"}, "tif": {"tiff", "tif"}}
+
+
+def check_detected_format(fmt: str, allowed_ext: set[str]) -> None:
+    """Gate 2b: check the format found by the signature check against the allowlist.
+
+    This runs for every source, so a file whose name claims one format but
+    whose bytes are another is judged by what it really is. ``jpeg``/``jpg``
+    and ``tiff``/``tif`` count as the same format.
+
+    Args:
+        fmt: A format name from ``imaging.sniff_image``.
+        allowed_ext: Accepted extensions, lowercase without dots.
+
+    Raises:
+        ImageError: ``unsupported_type`` if the format isn't allowed, with the
+            same advice as ``check_ext`` (e.g. how to enable HEIC).
+    """
+    if _FORMAT_ALIASES.get(fmt, {fmt}) & allowed_ext:
+        return
+    check_ext(fmt, allowed_ext)
+    raise ImageError("unsupported_type", f"actual format '{fmt}' is not in the allowed formats")
+
+
+def check_media_type(media_type: str, allowed_ext: set[str]) -> tuple[str | None, str]:
     """Apply the extension gate to a media type such as ``image/png``.
 
     Args:
         media_type: Lowercase media type from a ``data:`` URL; may be ``""``.
+        allowed_ext: Accepted extensions, lowercase without dots.
 
     Returns:
         The ``(ext, decision)`` tuple from ``check_ext``. An empty or unknown
@@ -317,7 +369,7 @@ def check_media_type(media_type: str) -> tuple[str | None, str]:
     if not media_type:
         return None, "unsniffed"
     if media_type in MEDIA_TYPE_EXT:
-        return check_ext(MEDIA_TYPE_EXT[media_type])
+        return check_ext(MEDIA_TYPE_EXT[media_type], allowed_ext)
     if not media_type.startswith("image/"):
         raise ImageError("unsupported_type", f"data: URL media type '{media_type}' is not an image")
     return None, "unsniffed"
@@ -348,13 +400,16 @@ def parse_data_url_header(url: str) -> tuple[str, bool]:
 
 # --------------------------------------------------------------- loading -----
 
-def load_source(source: ImageSource, max_bytes: int, timeout: float = 60.0) -> LoadedImage:
+def load_source(source: ImageSource, max_bytes: int, timeout: float = 60.0, *,
+                block_private_urls: bool = False) -> LoadedImage:
     """Read the bytes of a resolved source, enforcing the size cap.
 
     Args:
         source: The result of ``resolve_source``.
         max_bytes: Largest accepted image, in bytes.
         timeout: Socket timeout in seconds, for web URLs only.
+        block_private_urls: Refuse to download from non-public addresses (see
+            ``network``). Web URLs only.
 
     Returns:
         The ``LoadedImage``.
@@ -365,7 +420,9 @@ def load_source(source: ImageSource, max_bytes: int, timeout: float = 60.0) -> L
             (empty input).
     """
     if source.source_type == "url":
-        data, ctype, final_url = fetch_image(source.value, max_bytes, timeout)
+        data, ctype, final_url = fetch_image(
+            source.value, max_bytes, timeout, block_private=block_private_urls
+        )
         return LoadedImage(data, ctype, final_url)
     if source.source_type == "file":
         data, ctype = read_file(source.value, max_bytes, original=source.original)
@@ -393,20 +450,25 @@ def _too_large(max_bytes: int, tip: str) -> ImageError:
         The error, ready to raise.
     """
     return ImageError(
-        "too_large", f"image exceeds {max_bytes // (1024 * 1024)}MB cap — raise ALT_MAX_MB or {tip}"
+        "too_large",
+        f"image exceeds {max_bytes / (1024 * 1024):g}MB cap — raise --max-mb/ALT_MAX_MB or {tip}",
     )
 
 
-def fetch_image(url: str, max_bytes: int, timeout: float = 60.0) -> tuple[bytes, str, str]:
+def fetch_image(url: str, max_bytes: int, timeout: float = 60.0, *,
+                block_private: bool = False) -> tuple[bytes, str, str]:
     """Download the image into memory, enforcing a size cap. Nothing touches disk.
 
-    Redirects are followed. A non-image Content-Type only logs a warning, because
-    the byte signature check that follows is what decides.
+    Redirects are followed, but only to other http(s) URLs. A non-image
+    Content-Type only logs a warning, because the byte signature check that
+    follows is what decides.
 
     Args:
         url: A validated http(s) URL.
         max_bytes: Abort once the body grows past this many bytes.
         timeout: Socket timeout in seconds for connecting and each read.
+        block_private: Refuse to connect to non-public addresses, including
+            after a redirect (see ``network.build_opener``).
 
     Returns:
         ``(data, content_type, final_url)``: the body bytes, the response
@@ -415,7 +477,9 @@ def fetch_image(url: str, max_bytes: int, timeout: float = 60.0) -> tuple[bytes,
     Raises:
         ImageError: ``too_large`` if the body exceeds ``max_bytes``;
             ``download_failed`` on an HTTP error status, a connection failure,
-            a timeout, or an empty body.
+            a timeout, or an empty body; ``blocked`` if ``block_private`` is set
+            and the URL (or a redirect) leads to a non-public address, or a
+            redirect leads to a non-http(s) URL.
     """
     req = urllib.request.Request(
         url,
@@ -423,7 +487,7 @@ def fetch_image(url: str, max_bytes: int, timeout: float = 60.0) -> tuple[bytes,
     )
     chunks, total = [], 0
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with build_opener(block_private=block_private).open(req, timeout=timeout) as resp:
             ctype = resp.headers.get("Content-Type", "") or ""
             final_url = resp.geturl()
             while True:

@@ -3,8 +3,17 @@
 Pillow is optional at import time: if it is missing, ``prepare_image`` reports a
 ``missing_dependency`` error instead of this module failing to import.
 
+Two optional decoders are picked up automatically when present:
+
+* ``pillow-heif`` (``pip install 'alt-text-generator[heif]'``) adds HEIC/HEIF,
+  the default format for iPhone photos.
+* AVIF is decoded by Pillow itself when it was built with AVIF support, which
+  recent Pillow wheels are.
+
 Attributes:
     SIGNATURES: ``(magic bytes prefix, format name)`` pairs checked in order.
+    HEIF_BRANDS: ISO-BMFF ``ftyp`` brands that mean HEIC/HEIF.
+    AVIF_BRANDS: ISO-BMFF ``ftyp`` brands that mean AVIF.
 """
 
 from __future__ import annotations
@@ -19,6 +28,39 @@ try:
     _HAS_PIL = True
 except ImportError:
     _HAS_PIL = False
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+    _HAS_HEIF = True
+except Exception:  # noqa: BLE001 — not installed, or no Pillow for it to register with
+    _HAS_HEIF = False
+
+try:
+    from PIL import features as _pil_features
+
+    _HAS_AVIF = bool(_pil_features.check("avif"))
+except Exception:  # noqa: BLE001 — older Pillow without the AVIF feature flag
+    _HAS_AVIF = False
+
+HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
+AVIF_BRANDS = {b"avif", b"avis"}
+
+
+def optional_decoder_exts() -> set[str]:
+    """Return the extra formats that installed optional decoders can read.
+
+    Returns:
+        A subset of ``{"heic", "heif", "avif"}``; empty if no optional decoder
+        is available.
+    """
+    exts = set()
+    if _HAS_HEIF:
+        exts |= {"heic", "heif"}
+    if _HAS_AVIF:
+        exts.add("avif")
+    return exts
 
 
 SIGNATURES = (
@@ -38,12 +80,17 @@ def sniff_image(head: bytes) -> str | None:
     Catches HTML error pages, videos and PDFs passed off as images, whether
     downloaded, read from a file, or decoded from a ``data:`` URL.
 
+    HEIC and AVIF share their container format (ISO-BMFF) with MP4 and MOV
+    video, so they are told apart by the "brand" that follows ``ftyp``.
+
     Args:
         head: The first bytes of the file (16 is enough for every check).
 
     Returns:
-        ``"jpeg"``, ``"png"``, ``"gif"``, ``"bmp"``, ``"tiff"`` or ``"webp"``,
-        or ``None`` if the bytes match no known image signature.
+        ``"jpeg"``, ``"png"``, ``"gif"``, ``"bmp"``, ``"tiff"``, ``"webp"``,
+        ``"heic"``, ``"heif"`` or ``"avif"``, or ``None`` if the bytes match no
+        known image signature. Whether that format is accepted is decided
+        separately, by the allowlist.
 
     Raises:
         ImageError: ``unsupported_type`` if the bytes are a video container
@@ -55,6 +102,11 @@ def sniff_image(head: bytes) -> str | None:
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "webp"
     if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in AVIF_BRANDS:
+            return "avif"
+        if brand in HEIF_BRANDS:
+            return "heif" if brand in (b"mif1", b"msf1") else "heic"
         raise ImageError("unsupported_type", "source is a video container (MP4/MOV), not an image")
     if head[:4] == b"%PDF":
         raise ImageError("unsupported_type", "source is a PDF, not an image")

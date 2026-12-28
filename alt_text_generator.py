@@ -2,7 +2,8 @@
 """Compatibility shim for the original single-file script.
 
 Existing callers (e.g. a Node-RED "pythonshell in" node) can keep running
-`python3 alt_text_generator.py ...` with the same arguments, stdin and JSON output.
+`python3 alt_text_generator.py ...` with the same arguments, stdin and JSON output,
+and, as before, an exit status of 0 even when the request fails.
 The code now lives in the `alt_text_generator` package under src/; prefer the
 `alt-text` command or `python -m alt_text_generator` for new integrations.
 
@@ -25,4 +26,4 @@ if os.path.isdir(_SRC):
 if __name__ == "__main__":
     from alt_text_generator.cli import run
 
-    sys.exit(run())
+    sys.exit(run(exit_zero=True))  # the original script always exited 0

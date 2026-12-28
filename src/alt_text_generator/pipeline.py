@@ -11,25 +11,37 @@ import base64
 import time
 
 from ._version import __version__
-from .config import ENV
+from .config import load_env, mb_to_bytes
 from .errors import ImageError, log
 from .imaging import prepare_image, sniff_image
 from .options import apply_options, parse_input, read_payload
 from .prompts import CONDENSE_TEMPLATE, PROMPT_TEMPLATE, _length_rule, _limit_tokens, clean_text
 from .providers.ollama import call_ollama
-from .sources import gate_source, load_source, resolve_source
+from .sources import (
+    check_detected_format,
+    check_source_policy,
+    gate_source,
+    load_source,
+    resolve_source,
+)
 
 
 def run(args) -> dict:
     """Run one alt-text request from start to finish.
 
-    Stages: read the input (argv, ``--url``, or stdin), merge options, resolve
-    the image source (web URL, local file, ``file://`` URL, ``data:`` URL, or raw
-    bytes piped to stdin), check its declared type, load the bytes, confirm they
-    are an image, resize, then generate. When ``max_chars`` is set and the first description
-    overshoots, it is fed back for text-only condense passes, up to ``attempts``
-    model calls in total. With no limit, a reply cut off by the context window is
-    retried with the window doubled. The final text is never truncated.
+    Stages: read settings from the environment, read the input (argv,
+    ``--url``, or stdin), merge options, resolve the image source (web URL,
+    local file, ``file://`` URL, ``data:`` URL, or raw bytes piped to stdin),
+    apply the security policy and check its declared type, load the bytes,
+    confirm by signature that they are an allowed image format, resize, then
+    generate.
+
+    When ``max_chars`` is set and the first description overshoots, it is fed
+    back for text-only condense passes, up to ``attempts`` model calls in total.
+    With no limit, a reply cut off by the context window is retried with the
+    window doubled. The final text is never truncated. Unless ``num_predict``
+    is set explicitly, generation is unlimited, or capped by a token budget
+    derived from ``max_chars`` when one is set.
 
     Args:
         args: Namespace from ``cli.parse_args``. Options still unset are resolved
@@ -72,13 +84,22 @@ def run(args) -> dict:
     started = time.perf_counter()
 
     try:
-        # 1. input + options: JSON token, bare source string, raw stdin bytes, CLI flags
-        raw_payload = args.url_flag or args.url or read_payload()
+        # 1. settings, input and options: environment, JSON token, bare source
+        #    string, raw stdin bytes, CLI flags
+        env = load_env()
+        stdin_cap = mb_to_bytes(args.max_mb) if args.max_mb else env["max_bytes"]
+        raw_payload = args.url_flag or args.url or read_payload(stdin_cap)
         if isinstance(raw_payload, bytes):
             source_raw, opts = raw_payload, {}
         else:
             source_raw, opts = parse_input(raw_payload)
-        apply_options(args, opts)
+        apply_options(args, opts, env)
+
+        # no explicit token cap: unlimited, or derived from the character budget
+        if args.num_predict is not None:
+            num_predict = args.num_predict
+        else:
+            num_predict = _limit_tokens(args.max_chars) if args.max_chars else -1
 
         output["model"] = args.model
         output["max_chars"] = args.max_chars or None
@@ -88,11 +109,15 @@ def run(args) -> dict:
             "attempts": args.attempts,
             "max_edge": args.max_edge,
             "num_ctx": args.num_ctx,
-            "num_predict": args.num_predict,
+            "num_predict": num_predict,
             "timeout": args.timeout,
+            "fetch_timeout": args.fetch_timeout,
+            "max_mb": args.max_mb,
             "keep_alive": args.keep_alive,
             "host": args.host,
             "model": args.model,
+            "block_private_urls": args.block_private_urls,
+            "block_local_files": args.block_local_files,
             "dry_run": bool(args.dry_run),
         }
 
@@ -100,11 +125,13 @@ def run(args) -> dict:
         output["source_type"] = source.source_type
         output["source_url"] = source.location
         is_url = source.source_type == "url"
-        decision = gate_source(source)
+        check_source_policy(source, block_local_files=args.block_local_files)
+        gate_source(source, env["allowed_ext"])
 
         # 2. load: size-capped download, file read, or data: decode (memory only)
         t0 = time.perf_counter()
-        loaded = load_source(source, ENV["max_bytes"])
+        loaded = load_source(source, args.max_bytes, args.fetch_timeout,
+                             block_private_urls=args.block_private_urls)
         image_bytes, ctype = loaded.data, loaded.content_type
         output["timings_ms"]["download" if is_url else "read"] = round((time.perf_counter() - t0) * 1000)
 
@@ -116,8 +143,7 @@ def run(args) -> dict:
                 "not_an_image",
                 f"{what} not a recognised image (Content-Type '{ctype or 'none'}')",
             )
-        if decision == "unsniffed" and sniffed not in ENV["allowed_ext"]:
-            raise ImageError("unsupported_type", f"actual format '{sniffed}' is not in the allowlist")
+        check_detected_format(sniffed, env["allowed_ext"])
         output["source_url"] = loaded.location or source.location
 
         # 4. downscale for the model
@@ -138,7 +164,6 @@ def run(args) -> dict:
         hint = f"- Context hint: {args.context.strip()}.\n" if args.context.strip() else ""
         prompt = PROMPT_TEMPLATE.format(length_rule=_length_rule(args.max_chars), extra=hint)
         image_b64 = base64.b64encode(prepared).decode("ascii")
-        num_predict = _limit_tokens(args.max_chars) if args.max_chars else args.num_predict
         num_ctx = args.num_ctx
 
         text, metrics = "", {}
