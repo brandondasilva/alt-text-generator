@@ -1,4 +1,4 @@
-"""The end-to-end run: input -> validate -> download -> verify -> resize -> model.
+"""The end-to-end run: input -> resolve -> load -> verify -> resize -> model.
 
 The description is always returned whole: nothing here ever slices the text or
 appends "...". A character limit is a constraint handed to the model — if a pass
@@ -17,15 +17,16 @@ from .imaging import prepare_image, sniff_image
 from .options import apply_options, parse_input, read_payload
 from .prompts import CONDENSE_TEMPLATE, PROMPT_TEMPLATE, _length_rule, _limit_tokens, clean_text
 from .providers.ollama import call_ollama
-from .sources import check_extension, fetch_image, validate_url
+from .sources import gate_source, load_source, resolve_source
 
 
 def run(args) -> dict:
     """Run one alt-text request from start to finish.
 
-    Stages: read the input (argv URL, ``--url``, or stdin), merge options,
-    validate the URL and extension, download, confirm the bytes are an image,
-    resize, then generate. When ``max_chars`` is set and the first description
+    Stages: read the input (argv, ``--url``, or stdin), merge options, resolve
+    the image source (web URL, local file, ``file://`` URL, ``data:`` URL, or raw
+    bytes piped to stdin), check its declared type, load the bytes, confirm they
+    are an image, resize, then generate. When ``max_chars`` is set and the first description
     overshoots, it is fed back for text-only condense passes, up to ``attempts``
     model calls in total. With no limit, a reply cut off by the context window is
     retried with the window doubled. The final text is never truncated.
@@ -37,9 +38,13 @@ def run(args) -> dict:
     Returns:
         The result dict that the CLI prints as JSON. Key fields: ``success``,
         ``alt_text``, ``char_count``, ``over_limit``, ``complete``, ``warning``,
-        ``error``, ``error_code``, ``source_url``, ``model``, ``image`` (resize
-        details), ``ollama`` (last call's metrics), ``attempts`` (one entry per
-        model call), ``effective_options`` and ``timings_ms``.
+        ``error``, ``error_code``, ``source_url`` (final URL or absolute file
+        path; ``None`` for ``data:`` URLs and raw bytes), ``source_type``
+        (``"url"``, ``"file"``, ``"data"`` or ``"bytes"``; ``None`` if the input
+        couldn't be resolved), ``model``, ``image`` (resize details), ``ollama``
+        (last call's metrics), ``attempts`` (one entry per model call),
+        ``effective_options`` and ``timings_ms`` (``download`` for web URLs or
+        ``read`` for other sources, then ``resize``, ``model`` and ``total``).
 
     This function never raises: every failure is reported through ``success``,
     ``error`` and ``error_code``.
@@ -55,6 +60,7 @@ def run(args) -> dict:
         "error": None,
         "error_code": None,
         "source_url": None,
+        "source_type": None,
         "model": None,
         "version": __version__,
         "image": {},
@@ -66,9 +72,12 @@ def run(args) -> dict:
     started = time.perf_counter()
 
     try:
-        # 1. input + options: JSON token, bare URL, and/or CLI flags
+        # 1. input + options: JSON token, bare source string, raw stdin bytes, CLI flags
         raw_payload = args.url_flag or args.url or read_payload()
-        url_raw, opts = parse_input(raw_payload)
+        if isinstance(raw_payload, bytes):
+            source_raw, opts = raw_payload, {}
+        else:
+            source_raw, opts = parse_input(raw_payload)
         apply_options(args, opts)
 
         output["model"] = args.model
@@ -87,32 +96,36 @@ def run(args) -> dict:
             "dry_run": bool(args.dry_run),
         }
 
-        url = validate_url(url_raw)
-        output["source_url"] = url
-        declared_ext, decision = check_extension(url)
+        source = resolve_source(source_raw)
+        output["source_type"] = source.source_type
+        output["source_url"] = source.location
+        is_url = source.source_type == "url"
+        decision = gate_source(source)
 
-        # 2. download (size-capped stream, memory only)
+        # 2. load: size-capped download, file read, or data: decode (memory only)
         t0 = time.perf_counter()
-        image_bytes, ctype, final_url = fetch_image(url, ENV["max_bytes"])
-        output["timings_ms"]["download"] = round((time.perf_counter() - t0) * 1000)
+        loaded = load_source(source, ENV["max_bytes"])
+        image_bytes, ctype = loaded.data, loaded.content_type
+        output["timings_ms"]["download" if is_url else "read"] = round((time.perf_counter() - t0) * 1000)
 
-        # 3. confirm by file signature, not just by URL
+        # 3. confirm by file signature, not just by name or media type
         sniffed = sniff_image(image_bytes[:16])
         if sniffed is None:
+            what = "downloaded bytes are" if is_url else f"{source.source_type} contents are"
             raise ImageError(
                 "not_an_image",
-                f"downloaded bytes are not a recognised image (Content-Type '{ctype or 'none'}')",
+                f"{what} not a recognised image (Content-Type '{ctype or 'none'}')",
             )
         if decision == "unsniffed" and sniffed not in ENV["allowed_ext"]:
             raise ImageError("unsupported_type", f"actual format '{sniffed}' is not in the allowlist")
-        output["source_url"] = final_url or url
+        output["source_url"] = loaded.location or source.location
 
         # 4. downscale for the model
         t0 = time.perf_counter()
         prepared, meta = prepare_image(image_bytes, args.max_edge)
         meta["source_format"] = meta.get("source_format") or sniffed.upper()
         meta["content_type"] = ctype or None
-        meta["declared_ext"] = declared_ext
+        meta["declared_ext"] = source.declared_ext
         output["image"] = meta
         output["timings_ms"]["resize"] = round((time.perf_counter() - t0) * 1000)
 

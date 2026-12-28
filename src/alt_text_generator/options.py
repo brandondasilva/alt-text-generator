@@ -1,7 +1,11 @@
 """Reading the input payload and merging per-request options.
 
 Attributes:
-    PAYLOAD_URL_KEYS: JSON keys checked, in order, for the image URL.
+    PAYLOAD_SOURCE_KEYS: JSON keys checked, in order, for the image source (a
+        URL, file path, ``file://`` URL or ``data:`` URL).
+    STDIN_SLACK_BYTES: Extra stdin allowance on top of twice the image size cap,
+        so a JSON payload carrying a base64 ``data:`` URL of a full-size image
+        still fits.
     OPTION_SPEC: Options a JSON payload may set, mapped to
         ``(argparse attribute, type caster, minimum)``. A minimum of ``None``
         means the value is not clamped.
@@ -15,31 +19,34 @@ import sys
 from .config import ENV
 from .errors import ImageError
 
-PAYLOAD_URL_KEYS = ("url", "image_url", "thumbnail", "value", "payload")
+PAYLOAD_SOURCE_KEYS = ("url", "image_url", "path", "file", "thumbnail", "value", "payload")
+STDIN_SLACK_BYTES = 1024 * 1024
 
 
 def parse_input(raw: str | None) -> tuple[str, dict]:
-    """Split the raw input into an image URL and per-request options.
+    """Split the raw input into an image source and per-request options.
 
-    Accepts either a bare URL string or one compact JSON object passed as a
-    single token. Tolerates the token arriving wrapped in matching quotes, which
-    some shell-spawning integrations add. For JSON input, the URL is taken from
-    the first non-empty string among ``PAYLOAD_URL_KEYS``.
+    Accepts either a bare source string (URL, file path, ``file://`` URL or
+    ``data:`` URL) or one compact JSON object passed as a single token.
+    Tolerates the token arriving wrapped in matching quotes, which some
+    shell-spawning integrations add. For JSON input, the source is taken from
+    the first non-empty string among ``PAYLOAD_SOURCE_KEYS``.
 
     Args:
         raw: The argv token or stdin text. May be ``None``.
 
     Returns:
-        A ``(url, options)`` tuple. ``options`` is the whole JSON object (URL key
-        included), or an empty dict for a bare URL. The URL is not validated here.
+        A ``(source, options)`` tuple. ``options`` is the whole JSON object
+        (source key included), or an empty dict for a bare string. The source
+        is not validated here; see ``sources.resolve_source``.
 
     Raises:
         ImageError: ``invalid_url`` if the input is empty, is malformed JSON,
-            is JSON that isn't an object, or contains no usable URL.
+            is JSON that isn't an object, or contains no usable source.
     """
     text = (raw or "").strip()
     if not text:
-        raise ImageError("invalid_url", "no payload received (expected a URL or a JSON object)")
+        raise ImageError("invalid_url", "no payload received (expected a URL, file path, or JSON object)")
     if text[:1] in ('"', "'") and text[-1:] == text[:1]:
         text = text[1:-1].strip()
 
@@ -55,28 +62,54 @@ def parse_input(raw: str | None) -> tuple[str, dict]:
             raise ImageError("invalid_url", "JSON payload must be an object")
         opts = data
         text = next(
-            (data[k].strip() for k in PAYLOAD_URL_KEYS
+            (data[k].strip() for k in PAYLOAD_SOURCE_KEYS
              if isinstance(data.get(k), str) and data[k].strip()),
             "",
         )
 
     if not text:
-        raise ImageError("invalid_url", "payload contains no image URL")
+        raise ImageError("invalid_url", "payload contains no image source (url or path)")
     return text, opts
 
 
-def read_payload() -> str | None:
+def read_payload() -> str | bytes | None:
     """Read the whole input from stdin when it is piped in.
 
-    Only consulted when argv carries no URL, i.e. for ``echo ... | alt-text``.
+    Only consulted when argv carries no source, e.g. ``echo '{...}' | alt-text``
+    or ``alt-text < photo.jpg``. Input that is valid UTF-8 with no NUL bytes is
+    treated as text (a URL, path or JSON payload); anything else is treated as
+    raw image bytes. Every supported image format fails that text test, because
+    of its first byte or the NUL bytes in its header.
 
     Returns:
-        The stripped stdin text, or ``None`` if stdin is missing, is an
-        interactive terminal, or is empty.
+        The stripped stdin text, the raw bytes, or ``None`` if stdin is missing,
+        is an interactive terminal, or is empty.
+
+    Raises:
+        ImageError: ``too_large`` if stdin holds more than twice the image size
+            cap plus ``STDIN_SLACK_BYTES``.
     """
-    if sys.stdin is None or sys.stdin.isatty():
+    stream = sys.stdin
+    if stream is None or stream.isatty():
         return None
-    return sys.stdin.read().strip() or None
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:                           # text-only stream (e.g. replaced in tests)
+        return stream.read().strip() or None
+
+    limit = ENV["max_bytes"] * 2 + STDIN_SLACK_BYTES
+    data = buffer.read(limit + 1)
+    if len(data) > limit:
+        raise ImageError(
+            "too_large", f"stdin exceeds {limit // (1024 * 1024)}MB — raise ALT_MAX_MB"
+        )
+    if not data:
+        return None
+    if b"\x00" not in data:
+        try:
+            return data.decode("utf-8-sig").strip() or None
+        except UnicodeDecodeError:
+            pass
+    return data
 
 
 # key -> (argparse attribute, caster, minimum). minimum=None means no clamping.

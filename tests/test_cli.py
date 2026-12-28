@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_image
+
 ROOT = Path(__file__).resolve().parent.parent
 
 ENTRY_POINTS = {
@@ -90,3 +92,32 @@ def test_version_flag():
     from alt_text_generator import __version__
     proc = invoke(ENTRY_POINTS["module"], "--version")
     assert __version__ in proc.stdout
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_stdin_image_bytes(entry):
+    """``alt-text < photo.jpg`` reads the image straight from stdin."""
+    proc = subprocess.run(
+        [*ENTRY_POINTS[entry], "--dry-run"], input=make_image("JPEG"),
+        capture_output=True, env=clean_env(), cwd=ROOT, timeout=60,
+    )
+    out = json.loads(proc.stdout)
+    assert (out["success"], out["source_type"]) == (True, "bytes")
+
+
+def test_stdin_non_image_bytes():
+    """Binary stdin that isn't an image is ``not_an_image``, not a garbled path."""
+    proc = subprocess.run(
+        [*ENTRY_POINTS["module"], "--dry-run"], input=b"\x00\x01\x02binary junk",
+        capture_output=True, env=clean_env(), cwd=ROOT, timeout=60,
+    )
+    assert json.loads(proc.stdout)["error_code"] == "not_an_image"
+
+
+def test_local_path_argument(tmp_path):
+    """A file path on the command line works from any working directory."""
+    path = tmp_path / "a.png"
+    path.write_bytes(make_image("PNG"))
+    proc = invoke(ENTRY_POINTS["root_script"], "a.png", "--dry-run", cwd=tmp_path)
+    out = json.loads(proc.stdout)
+    assert (out["success"], out["source_type"], out["source_url"]) == (True, "file", str(path))

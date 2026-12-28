@@ -35,7 +35,8 @@ SIGNATURES = (
 def sniff_image(head: bytes) -> str | None:
     """Gate 2: identify the real file type from its leading "magic" bytes.
 
-    Catches HTML error pages, videos and PDFs served under an image URL.
+    Catches HTML error pages, videos and PDFs passed off as images, whether
+    downloaded, read from a file, or decoded from a ``data:`` URL.
 
     Args:
         head: The first bytes of the file (16 is enough for every check).
@@ -54,9 +55,9 @@ def sniff_image(head: bytes) -> str | None:
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "webp"
     if len(head) >= 12 and head[4:8] == b"ftyp":
-        raise ImageError("unsupported_type", "URL returned a video container (MP4/MOV), not an image")
+        raise ImageError("unsupported_type", "source is a video container (MP4/MOV), not an image")
     if head[:4] == b"%PDF":
-        raise ImageError("unsupported_type", "URL returned a PDF, not an image")
+        raise ImageError("unsupported_type", "source is a PDF, not an image")
     return None
 
 

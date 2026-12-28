@@ -12,9 +12,21 @@ class ImageError(Exception):
     fields of the JSON result, so callers can branch on the code instead of
     parsing the message.
 
-    Codes currently in use: ``invalid_url``, ``unsupported_type``,
-    ``download_failed``, ``too_large``, ``not_an_image``, ``missing_dependency``,
-    ``model_error`` and ``empty_response``.
+    Codes currently in use:
+
+    * ``invalid_url``: the input is empty, malformed, or not a usable source
+      (bad JSON, unsupported URL scheme, malformed ``data:`` URL).
+    * ``file_not_found``: a local path or ``file://`` URL points at nothing.
+    * ``file_unreadable``: a local path exists but isn't a readable, non-empty
+      regular file.
+    * ``unsupported_type``: the extension, media type or actual format isn't
+      accepted.
+    * ``download_failed``: an HTTP error, connection failure or empty response.
+    * ``too_large``: the image exceeds the size cap.
+    * ``not_an_image``: the bytes aren't a recognisable or decodable image.
+    * ``missing_dependency``: Pillow isn't installed.
+    * ``model_error``: the model server failed or couldn't be reached.
+    * ``empty_response``: the model returned no usable text.
 
     Attributes:
         code: Short, stable identifier for the kind of failure.

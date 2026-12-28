@@ -1,4 +1,4 @@
-"""End-to-end runs of the pipeline against the local fake image host + fake Ollama."""
+"""End-to-end runs of the pipeline for every source type, against the local fake servers."""
 
 import base64
 
@@ -7,10 +7,11 @@ import pytest
 from alt_text_generator import __version__
 from alt_text_generator.cli import main
 from alt_text_generator.config import ENV
+from conftest import make_image
 
 OUTPUT_KEYS = {
     "success", "alt_text", "char_count", "max_chars", "over_limit", "complete", "warning",
-    "error", "error_code", "source_url", "model", "version", "image", "ollama", "attempts",
+    "error", "error_code", "source_url", "source_type", "model", "version", "image", "ollama", "attempts",
     "effective_options", "timings_ms",
 }
 
@@ -195,7 +196,110 @@ def test_model_unreachable(server):
 
 
 def test_invalid_input(server):
-    """Input that isn't a URL is ``invalid_url``."""
-    out = main(["not a url"])
+    """Input with an unsupported URL scheme is ``invalid_url``."""
+    out = main(["ftp://x.test/a.jpg"])
     assert out["success"] is False
     assert out["error_code"] == "invalid_url"
+    assert out["source_type"] is None
+
+
+def run_source(server, source, *flags):
+    """Run the pipeline on any source string, using the fake server as the Ollama host."""
+    return main([source, "--host", server.base, "--model", "test-model", *flags])
+
+
+def test_local_file(server, tmp_path):
+    """A local path is read and reported as a ``file`` source at its absolute path."""
+    path = tmp_path / "photo.png"
+    path.write_bytes(make_image("PNG", (300, 200)))
+    server.ollama_replies = [reply("A red rectangle.")]
+    out = run_source(server, str(path))
+    assert out["success"] is True
+    assert out["alt_text"] == "A red rectangle."
+    assert (out["source_type"], out["source_url"]) == ("file", str(path))
+    assert out["image"]["content_type"] == "image/png"
+    assert out["image"]["declared_ext"] == "png"
+    assert "read" in out["timings_ms"] and "download" not in out["timings_ms"]
+    assert "images" in server.ollama_requests[0]
+
+
+def test_relative_path_and_file_url(server, tmp_path, monkeypatch):
+    """Relative paths and ``file://`` URLs both resolve to the same absolute path."""
+    (tmp_path / "a.jpg").write_bytes(make_image("JPEG"))
+    monkeypatch.chdir(tmp_path)
+    assert run_source(server, "a.jpg", "--dry-run")["source_url"] == str(tmp_path / "a.jpg")
+    out = run_source(server, (tmp_path / "a.jpg").as_uri(), "--dry-run")
+    assert (out["success"], out["source_type"], out["source_url"]) == (True, "file", str(tmp_path / "a.jpg"))
+
+
+def test_json_payload_path(server, tmp_path):
+    """A JSON payload can name a local file with ``path``."""
+    path = tmp_path / "a.jpg"
+    path.write_bytes(make_image("JPEG"))
+    out = main([f'{{"path": "{path}", "dry_run": true}}'])
+    assert (out["success"], out["source_type"]) == (True, "file")
+
+
+def test_data_url(server):
+    """A ``data:`` URL is decoded and reported with no ``source_url``."""
+    url = "data:image/png;base64," + base64.b64encode(make_image("PNG")).decode()
+    server.ollama_replies = [reply("A red square.")]
+    out = run_source(server, url)
+    assert out["success"] is True
+    assert (out["source_type"], out["source_url"]) == ("data", None)
+    assert out["image"]["content_type"] == "image/png"
+
+
+def test_file_extension_mismatch_trusts_bytes(server, tmp_path):
+    """A PNG saved as ``.jpg`` still works: the signature check decides the format."""
+    path = tmp_path / "really-a-png.jpg"
+    path.write_bytes(make_image("PNG"))
+    out = run_source(server, str(path), "--dry-run")
+    assert out["success"] is True
+    assert out["image"]["source_format"] == "PNG"
+
+
+@pytest.mark.parametrize("case, code", [
+    ("missing", "file_not_found"),
+    ("directory", "file_unreadable"),
+    ("html_named_jpg", "not_an_image"),
+])
+def test_file_failures(server, tmp_path, case, code):
+    """File problems come back as error codes, with the source still reported."""
+    path = {"missing": tmp_path / "missing.jpg", "directory": tmp_path,
+            "html_named_jpg": tmp_path / "page.jpg"}[case]
+    if case == "html_named_jpg":
+        path.write_text("<html>")
+    out = run_source(server, str(path))
+    assert (out["success"], out["error_code"]) == (False, code)
+    assert (out["source_type"], out["source_url"]) == ("file", str(path))
+
+
+@pytest.mark.parametrize("source, source_type, reported", [
+    ("https://x.test/a.heic", "url", "https://x.test/a.heic"),
+    ("{tmp}/clip.mp4", "file", "{tmp}/clip.mp4"),
+    ("data:text/html,hi", "data", None),
+])
+def test_rejected_type_still_reports_source(server, tmp_path, source, source_type, reported):
+    """A type rejected before loading still reports which source was asked for."""
+    out = run_source(server, source.format(tmp=tmp_path))
+    assert out["error_code"] == "unsupported_type"
+    assert out["source_type"] == source_type
+    assert out["source_url"] == (reported and reported.format(tmp=tmp_path))
+
+
+def test_not_an_image_message_names_source(server, tmp_path):
+    """The not-an-image error says what kind of source held the bad bytes."""
+    path = tmp_path / "page.jpg"
+    path.write_text("<html>")
+    assert run_source(server, str(path))["error"].startswith("file contents are not a recognised image")
+
+
+def test_raw_bytes_from_stdin(server, monkeypatch):
+    """Image bytes piped to stdin are a ``bytes`` source with no ``source_url``."""
+    monkeypatch.setattr("alt_text_generator.pipeline.read_payload", lambda: make_image("GIF"))
+    out = main(["--dry-run"])
+    assert out["success"] is True
+    assert (out["source_type"], out["source_url"]) == ("bytes", None)
+    assert out["image"]["source_format"] == "GIF"
+    assert out["image"]["declared_ext"] is None

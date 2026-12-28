@@ -1,11 +1,15 @@
-"""Tests for input parsing and option precedence (``options`` module)."""
+"""Tests for input parsing, stdin reading and option precedence (``options`` module)."""
+
+import io
+import sys
 
 import pytest
 
 from alt_text_generator.cli import parse_args
 from alt_text_generator.config import ENV
 from alt_text_generator.errors import ImageError
-from alt_text_generator.options import apply_options, parse_input
+from alt_text_generator.options import STDIN_SLACK_BYTES, apply_options, parse_input, read_payload
+from conftest import make_image
 
 
 class TestParseInput:
@@ -26,9 +30,9 @@ class TestParseInput:
         assert url == "https://x.test/a.jpg"
         assert opts["max_chars"] == 125
 
-    @pytest.mark.parametrize("key", ["url", "image_url", "thumbnail", "value", "payload"])
+    @pytest.mark.parametrize("key", ["url", "image_url", "path", "file", "thumbnail", "value", "payload"])
     def test_url_key_aliases(self, key):
-        """Every supported key name can carry the URL; whitespace is trimmed."""
+        """Every supported key name can carry the source; whitespace is trimmed."""
         assert parse_input(f'{{"{key}": " https://x.test/a.jpg "}}')[0] == "https://x.test/a.jpg"
 
     def test_url_key_priority(self):
@@ -119,3 +123,49 @@ class TestApplyOptions:
     def test_host_trailing_slash_stripped(self):
         """A trailing slash on the host is removed."""
         assert resolved([], {"host": "http://h:1/"}).host == "http://h:1"
+
+
+class FakeStdin:
+    """Stand-in for ``sys.stdin`` with a binary ``buffer``, as when input is piped."""
+
+    def __init__(self, data: bytes, tty: bool = False):
+        """Hold ``data`` for reading; ``tty`` mimics an interactive terminal."""
+        self.buffer = io.BytesIO(data)
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        """Report whether this pretends to be a terminal."""
+        return self._tty
+
+
+class TestReadPayload:
+    """``read_payload``: telling piped text apart from piped image bytes."""
+
+    def test_text(self, monkeypatch):
+        """UTF-8 text is decoded and stripped (a leading BOM included)."""
+        monkeypatch.setattr(sys, "stdin", FakeStdin(b"\xef\xbb\xbf https://x.test/a.jpg\n"))
+        assert read_payload() == "https://x.test/a.jpg"
+
+    @pytest.mark.parametrize("fmt", ["JPEG", "PNG", "GIF", "BMP", "TIFF", "WEBP"])
+    def test_image_bytes(self, monkeypatch, fmt):
+        """Every supported image format is returned as raw bytes, never decoded as text."""
+        data = make_image(fmt)
+        monkeypatch.setattr(sys, "stdin", FakeStdin(data))
+        assert read_payload() == data
+
+    def test_terminal_and_empty(self, monkeypatch):
+        """An interactive terminal, empty input and blank text all give ``None``."""
+        monkeypatch.setattr(sys, "stdin", FakeStdin(b"x", tty=True))
+        assert read_payload() is None
+        monkeypatch.setattr(sys, "stdin", FakeStdin(b""))
+        assert read_payload() is None
+        monkeypatch.setattr(sys, "stdin", FakeStdin(b"  \n"))
+        assert read_payload() is None
+
+    def test_too_large(self, monkeypatch):
+        """Stdin beyond twice the image cap plus slack is ``too_large``."""
+        monkeypatch.setitem(ENV, "max_bytes", 10)
+        monkeypatch.setattr(sys, "stdin", FakeStdin(b"a" * (20 + STDIN_SLACK_BYTES + 1)))
+        with pytest.raises(ImageError) as e:
+            read_payload()
+        assert e.value.code == "too_large"

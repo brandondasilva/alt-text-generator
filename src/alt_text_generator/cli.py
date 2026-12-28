@@ -1,16 +1,26 @@
 """Command-line entry point: `alt-text`, `python -m alt_text_generator`, or the root script.
 
-Input : an http(s) image URL, or one compact JSON object, via argv or stdin.
+Input : one image source, or one compact JSON object, via argv or stdin.
+        A source is an http(s) URL, a local file path, a file:// URL, or a
+        data: URL. Raw image bytes can also be piped to stdin.
         {"url":"https://...","max_chars":125,"context":"concert photography"}
+        {"path":"~/Pictures/photo.jpg","max_chars":125}
 Output: one JSON object on stdout. Exit code is always 0 — branch on `success`.
 
 Usage:
     alt-text "https://example.com/photo.jpg"
     alt-text "https://example.com/photo.jpg" --max-chars 125
+    alt-text ~/Pictures/photo.jpg
+    alt-text "file:///home/me/Pictures/photo.jpg"
+    alt-text "data:image/png;base64,iVBORw0KGgo..."
     alt-text '{"url":"https://...","max_chars":125}'
     alt-text '{"url":"https://...","max_chars":125}' --max-chars 100
     alt-text --dry-run "https://example.com/photo.jpg"
-    echo '{"url":"https://..."}' | alt-text
+    echo '{"path":"photo.jpg"}' | alt-text
+    alt-text < photo.jpg
+
+Large data: URLs are best sent on stdin (inside a JSON payload or alone):
+operating systems limit the size of a single command-line argument.
 """
 
 from __future__ import annotations
@@ -41,11 +51,15 @@ def parse_args(argv):
             exits with status 2 for the latter).
     """
     p = argparse.ArgumentParser(
-        description="Generate full alt text for an image URL via a local Ollama model.",
+        description="Generate full alt text for an image (URL, local file, or data: URL) "
+                    "via a local Ollama model. With no source argument, reads a source, "
+                    "JSON payload, or raw image bytes from stdin.",
         epilog="Precedence: CLI flag > JSON payload value > environment variable > default.",
     )
-    p.add_argument("url", nargs="?", help="http(s) URL, or one compact JSON object")
-    p.add_argument("--url", dest="url_flag", help="http(s) URL or JSON object (alternative form)")
+    p.add_argument("url", nargs="?", metavar="source",
+                   help="http(s) URL, file path, file:// URL, data: URL, or one compact JSON object")
+    p.add_argument("--url", dest="url_flag", metavar="SOURCE",
+                   help="same as the positional source (alternative form)")
     p.add_argument("--max-chars", type=int, default=None,
                    help="0 = no limit; >0 = the model must produce text that fits "
                         "(never cut afterwards)")

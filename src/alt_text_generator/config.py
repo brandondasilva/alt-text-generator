@@ -12,7 +12,7 @@ Environment (all optional):
     ALT_MAX_CHARS     0     (0 = no limit)
     ALT_ATTEMPTS      3     (1 generate + up to 2 condense passes)
     ALT_TIMEOUT       300   (seconds, per model call)
-    ALT_MAX_MB        25    (download size cap)
+    ALT_MAX_MB        25    (size cap for any image source)
     ALT_MAX_EDGE      1028  (longest edge in px; never upscales)
     ALT_ALLOWED_EXT   jpg,jpeg,png,webp,gif,bmp,tif,tiff
 
