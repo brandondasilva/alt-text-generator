@@ -25,8 +25,21 @@ from .pipeline import run as run_pipeline
 
 
 def parse_args(argv):
-    """Every option defaults to None so apply_options() can tell an explicit CLI
-    flag apart from an untouched default."""
+    """Parse command-line arguments.
+
+    Every option defaults to ``None`` so ``options.apply_options`` can tell an
+    explicit flag apart from one that was never given.
+
+    Args:
+        argv: Argument list, without the program name.
+
+    Returns:
+        The parsed ``argparse.Namespace``.
+
+    Raises:
+        SystemExit: On ``--help``, ``--version``, or invalid arguments (argparse
+            exits with status 2 for the latter).
+    """
     p = argparse.ArgumentParser(
         description="Generate full alt text for an image URL via a local Ollama model.",
         epilog="Precedence: CLI flag > JSON payload value > environment variable > default.",
@@ -56,13 +69,32 @@ def parse_args(argv):
 
 
 def main(argv=None) -> dict:
-    """Parse argv (defaults to sys.argv[1:]) and return the result dict."""
+    """Run the tool and return the result instead of printing it.
+
+    Args:
+        argv: Argument list without the program name. Defaults to
+            ``sys.argv[1:]``.
+
+    Returns:
+        The result dict described in ``pipeline.run``.
+    """
     args = parse_args(sys.argv[1:] if argv is None else argv)
     return run_pipeline(args)
 
 
 def run(argv=None) -> int:
-    """Console-script entry: write the JSON result to stdout. Always returns 0."""
+    """Console-script entry point: print the JSON result to stdout.
+
+    The JSON is written without a trailing newline. Failures are reported inside
+    the JSON, so the exit status is always 0.
+
+    Args:
+        argv: Argument list without the program name. Defaults to
+            ``sys.argv[1:]``.
+
+    Returns:
+        The process exit status, always ``0``.
+    """
     sys.stdout.write(json.dumps(main(argv)))
     return 0
 

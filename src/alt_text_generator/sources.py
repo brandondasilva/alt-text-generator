@@ -1,4 +1,11 @@
-"""Where image bytes come from: URL validation, extension gate and download."""
+"""Where image bytes come from: URL validation, extension gate and download.
+
+Attributes:
+    UNSUPPORTED_IMAGE_EXT: Image extensions that are rejected up front, mapped
+        to the advice shown to the user.
+    NON_IMAGE_EXT: Extensions that are clearly not images (video, audio,
+        documents, archives) and are rejected without downloading.
+"""
 
 from __future__ import annotations
 
@@ -28,7 +35,21 @@ NON_IMAGE_EXT = {
 
 
 def validate_url(raw: str) -> str:
-    """Accept only absolute http(s) URLs."""
+    """Normalise and check that the input is an absolute http(s) URL.
+
+    Surrounding whitespace and quotes are stripped, and a protocol-relative URL
+    (``//host/path``) is upgraded to ``https:``.
+
+    Args:
+        raw: The URL string taken from the input.
+
+    Returns:
+        The cleaned URL.
+
+    Raises:
+        ImageError: ``invalid_url`` if the URL is empty, is a ``data:`` URL, uses
+            a scheme other than http/https, or has no host.
+    """
     url = (raw or "").strip().strip('"\'')
     if not url:
         raise ImageError("invalid_url", "no URL supplied (argument, --url, or payload)")
@@ -47,7 +68,24 @@ def validate_url(raw: str) -> str:
 
 
 def check_extension(url: str) -> tuple[str | None, str]:
-    """Gate 1: extension allowlist. Returns (ext_or_None, 'ok'|'unsniffed')."""
+    """Gate 1: judge the file type from the URL path's extension.
+
+    Allowed extensions (``ENV["allowed_ext"]``) pass. Known-unsupported image
+    types and known non-image types are rejected before any download. Anything
+    else, including no extension at all (media IDs, signed URLs), is left for
+    the byte signature check after download to decide.
+
+    Args:
+        url: A validated http(s) URL. The query string is ignored.
+
+    Returns:
+        ``(ext, decision)``: ``ext`` is the lowercase extension without a dot, or
+        ``None`` if there is none. ``decision`` is ``"ok"`` for an allowed
+        extension or ``"unsniffed"`` when the bytes must decide.
+
+    Raises:
+        ImageError: ``unsupported_type`` for a rejected extension.
+    """
     path = urllib.parse.urlparse(url).path
     ext = os.path.splitext(os.path.basename(path))[1].lower().lstrip(".")
 
@@ -62,7 +100,25 @@ def check_extension(url: str) -> tuple[str | None, str]:
 
 
 def fetch_image(url: str, max_bytes: int, timeout: float = 60.0) -> tuple[bytes, str, str]:
-    """Stream the image into memory. Nothing is written to disk."""
+    """Download the image into memory, enforcing a size cap. Nothing touches disk.
+
+    Redirects are followed. A non-image Content-Type only logs a warning, because
+    the byte signature check that follows is what decides.
+
+    Args:
+        url: A validated http(s) URL.
+        max_bytes: Abort once the body grows past this many bytes.
+        timeout: Socket timeout in seconds for connecting and each read.
+
+    Returns:
+        ``(data, content_type, final_url)``: the body bytes, the response
+        Content-Type header (``""`` if absent), and the URL after redirects.
+
+    Raises:
+        ImageError: ``too_large`` if the body exceeds ``max_bytes``;
+            ``download_failed`` on an HTTP error status, a connection failure,
+            a timeout, or an empty body.
+    """
     req = urllib.request.Request(
         url,
         headers={"User-Agent": f"alt-text-generator/{__version__}", "Accept": "image/*,*/*;q=0.8"},

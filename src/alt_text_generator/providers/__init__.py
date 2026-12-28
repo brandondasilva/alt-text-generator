@@ -1,4 +1,7 @@
-"""Model providers. Only Ollama for now; a shared interface arrives with more adapters."""
+"""Model providers that turn a prompt (and optional image) into text.
+
+Only Ollama for now; a shared provider interface arrives with more adapters.
+"""
 
 from .ollama import call_ollama
 

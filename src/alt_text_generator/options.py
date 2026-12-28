@@ -1,4 +1,11 @@
-"""Reading the input payload and merging per-request options."""
+"""Reading the input payload and merging per-request options.
+
+Attributes:
+    PAYLOAD_URL_KEYS: JSON keys checked, in order, for the image URL.
+    OPTION_SPEC: Options a JSON payload may set, mapped to
+        ``(argparse attribute, type caster, minimum)``. A minimum of ``None``
+        means the value is not clamped.
+"""
 
 from __future__ import annotations
 
@@ -12,10 +19,23 @@ PAYLOAD_URL_KEYS = ("url", "image_url", "thumbnail", "value", "payload")
 
 
 def parse_input(raw: str | None) -> tuple[str, dict]:
-    """Accept a bare URL string, or a compact JSON object as one token.
+    """Split the raw input into an image URL and per-request options.
 
-    Returns (url, options). Tolerates the token arriving wrapped in quotes, which
-    some shell-spawning integrations add.
+    Accepts either a bare URL string or one compact JSON object passed as a
+    single token. Tolerates the token arriving wrapped in matching quotes, which
+    some shell-spawning integrations add. For JSON input, the URL is taken from
+    the first non-empty string among ``PAYLOAD_URL_KEYS``.
+
+    Args:
+        raw: The argv token or stdin text. May be ``None``.
+
+    Returns:
+        A ``(url, options)`` tuple. ``options`` is the whole JSON object (URL key
+        included), or an empty dict for a bare URL. The URL is not validated here.
+
+    Raises:
+        ImageError: ``invalid_url`` if the input is empty, is malformed JSON,
+            is JSON that isn't an object, or contains no usable URL.
     """
     text = (raw or "").strip()
     if not text:
@@ -46,7 +66,14 @@ def parse_input(raw: str | None) -> tuple[str, dict]:
 
 
 def read_payload() -> str | None:
-    """Only consulted when argv carries no URL — i.e. stdin-pipe style invocation."""
+    """Read the whole input from stdin when it is piped in.
+
+    Only consulted when argv carries no URL, i.e. for ``echo ... | alt-text``.
+
+    Returns:
+        The stripped stdin text, or ``None`` if stdin is missing, is an
+        interactive terminal, or is empty.
+    """
     if sys.stdin is None or sys.stdin.isatty():
         return None
     return sys.stdin.read().strip() or None
@@ -67,10 +94,24 @@ OPTION_SPEC = {
 
 
 def apply_options(args, opts: dict) -> None:
-    """Merge order: explicit CLI flag > payload value > env > built-in default.
+    """Resolve every option on ``args`` in place.
 
-    Every argparse option defaults to None, so "still None" means the flag was not
-    given on the command line and a payload value may fill it.
+    Merge order: explicit CLI flag > payload value > environment > built-in
+    default. Every argparse option defaults to ``None``, so an attribute that is
+    still ``None`` means the flag was not given and a payload value may fill it.
+
+    Payload values are cast to the option's type and raised to its minimum
+    (``OPTION_SPEC``). A negative ``num_predict`` becomes ``-1`` (unlimited), and
+    a ``max_chars`` of ``0``, ``"0"`` or any boolean means "no limit". A payload
+    can turn ``dry_run`` on but never off.
+
+    Args:
+        args: Namespace from ``cli.parse_args``. Modified in place.
+        opts: The options dict returned by ``parse_input``.
+
+    Raises:
+        ImageError: ``invalid_url`` if a payload value can't be converted to the
+            option's type.
     """
     if opts.get("dry_run") is True:
         args.dry_run = True

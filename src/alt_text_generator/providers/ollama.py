@@ -12,6 +12,32 @@ from ..errors import ImageError
 def call_ollama(prompt: str, *, image_b64: str | None, model: str, host: str,
                 keep_alive: str, timeout: float, num_ctx: int,
                 num_predict: int, temperature: float = 0.2) -> tuple[str, dict]:
+    """Send one non-streaming request to Ollama's ``/api/generate`` endpoint.
+
+    Reasoning output is switched off (``think: false``). If the reply's
+    ``response`` field is empty, its ``thinking`` field is used instead.
+
+    Args:
+        prompt: The full prompt text.
+        image_b64: Base64-encoded JPEG to attach, or ``None`` for a text-only call.
+        model: Ollama model name, e.g. ``"qwen3.5:4b"``.
+        host: Ollama base URL without a trailing slash.
+        keep_alive: How long Ollama keeps the model loaded afterwards, e.g. ``"30m"``.
+        timeout: Socket timeout in seconds (connecting, and waiting for the reply).
+        num_ctx: Context window size in tokens.
+        num_predict: Maximum tokens to generate; ``-1`` means no limit.
+        temperature: Sampling temperature.
+
+    Returns:
+        ``(raw_text, metrics)``. ``metrics`` holds ``done_reason`` (``"stop"``
+        when the model finished, ``"length"`` when it hit a limit),
+        ``hit_token_cap``, ``eval_count``, ``prompt_eval_count``,
+        ``total_duration_ms``, ``load_duration_ms`` and ``num_ctx``.
+
+    Raises:
+        ImageError: ``model_error`` on an HTTP error, an unreachable server, or
+            a timeout.
+    """
     payload = {
         "model": model,
         "prompt": prompt,

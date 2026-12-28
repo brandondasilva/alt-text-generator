@@ -1,4 +1,11 @@
-"""Confirming image bytes by signature, and downscaling them for the model."""
+"""Confirming image bytes by signature, and downscaling them for the model.
+
+Pillow is optional at import time: if it is missing, ``prepare_image`` reports a
+``missing_dependency`` error instead of this module failing to import.
+
+Attributes:
+    SIGNATURES: ``(magic bytes prefix, format name)`` pairs checked in order.
+"""
 
 from __future__ import annotations
 
@@ -26,7 +33,21 @@ SIGNATURES = (
 
 
 def sniff_image(head: bytes) -> str | None:
-    """Gate 2: real file signature. Catches HTML error pages and video bodies."""
+    """Gate 2: identify the real file type from its leading "magic" bytes.
+
+    Catches HTML error pages, videos and PDFs served under an image URL.
+
+    Args:
+        head: The first bytes of the file (16 is enough for every check).
+
+    Returns:
+        ``"jpeg"``, ``"png"``, ``"gif"``, ``"bmp"``, ``"tiff"`` or ``"webp"``,
+        or ``None`` if the bytes match no known image signature.
+
+    Raises:
+        ImageError: ``unsupported_type`` if the bytes are a video container
+            (MP4/MOV) or a PDF.
+    """
     for sig, kind in SIGNATURES:
         if head.startswith(sig):
             return kind
@@ -40,7 +61,25 @@ def sniff_image(head: bytes) -> str | None:
 
 
 def prepare_image(raw: bytes, max_edge: int) -> tuple[bytes, dict]:
-    """Downscale so the long edge is <= max_edge (never upscales). Returns JPEG bytes."""
+    """Decode, orient and downscale an image, then re-encode it as JPEG for the model.
+
+    Steps: apply the EXIF orientation (so phone photos aren't sideways), shrink
+    so the longest edge is at most ``max_edge`` (never enlarging), flatten any
+    transparency onto white, and save as an RGB JPEG at quality 85.
+
+    Args:
+        raw: The original image file bytes.
+        max_edge: Maximum length in pixels of the longer side.
+
+    Returns:
+        ``(jpeg_bytes, meta)``. ``meta`` holds ``source_format``,
+        ``source_width``, ``source_height``, the output ``width`` and ``height``,
+        ``bytes`` (output size), ``resized`` and ``scale``.
+
+    Raises:
+        ImageError: ``missing_dependency`` if Pillow isn't installed;
+            ``not_an_image`` if Pillow can't decode the bytes.
+    """
     if not _HAS_PIL:
         raise ImageError("missing_dependency", "Pillow is not installed for this interpreter")
 

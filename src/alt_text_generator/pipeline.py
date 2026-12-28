@@ -21,10 +21,28 @@ from .sources import check_extension, fetch_image, validate_url
 
 
 def run(args) -> dict:
-    """Run one request described by a parsed argparse namespace.
+    """Run one alt-text request from start to finish.
 
-    Never raises: every failure is reported in the returned dict via
-    ``success``/``error``/``error_code``.
+    Stages: read the input (argv URL, ``--url``, or stdin), merge options,
+    validate the URL and extension, download, confirm the bytes are an image,
+    resize, then generate. When ``max_chars`` is set and the first description
+    overshoots, it is fed back for text-only condense passes, up to ``attempts``
+    model calls in total. With no limit, a reply cut off by the context window is
+    retried with the window doubled. The final text is never truncated.
+
+    Args:
+        args: Namespace from ``cli.parse_args``. Options still unset are resolved
+            in place by ``options.apply_options``.
+
+    Returns:
+        The result dict that the CLI prints as JSON. Key fields: ``success``,
+        ``alt_text``, ``char_count``, ``over_limit``, ``complete``, ``warning``,
+        ``error``, ``error_code``, ``source_url``, ``model``, ``image`` (resize
+        details), ``ollama`` (last call's metrics), ``attempts`` (one entry per
+        model call), ``effective_options`` and ``timings_ms``.
+
+    This function never raises: every failure is reported through ``success``,
+    ``error`` and ``error_code``.
     """
     output = {
         "success": False,

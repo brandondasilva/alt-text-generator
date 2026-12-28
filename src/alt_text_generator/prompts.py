@@ -1,4 +1,16 @@
-"""Prompt templates, length budgeting and output cleanup."""
+"""Prompt templates, length budgeting and output cleanup.
+
+Attributes:
+    PROMPT_TEMPLATE: The main describe-this-image prompt. Placeholders:
+        ``{length_rule}`` (from ``_length_rule``) and ``{extra}`` (an optional
+        context-hint line, or empty).
+    CONDENSE_TEMPLATE: Text-only prompt that rewrites an over-long draft.
+        Placeholders: ``{max_chars}`` and ``{draft}``.
+    THINK_RE: Matches ``<think>``/``<thinking>`` reasoning blocks, closed or not.
+    PREFIX_RE: Matches a leading "Alt text:" / "Description -" style label.
+    EMOJI_RE: Matches the emoji and pictograph code point ranges.
+    ELLIPSIS_RE: Matches trailing "..." or "…" runs.
+"""
 
 from __future__ import annotations
 
@@ -37,8 +49,20 @@ ELLIPSIS_RE = re.compile(r"(?:\s*(?:\.{3,}|\u2026))+$")
 
 
 def clean_text(text: str) -> str:
-    """Strip reasoning blocks, emoji, markdown, framing and any trailing ellipsis.
-    Presentation only — the body is never shortened."""
+    """Tidy a raw model reply into publishable alt text.
+
+    Removes reasoning blocks, emoji, markdown symbols, curly quotes, a leading
+    "Alt text:" style label, wrapping quotes and a trailing ellipsis, collapses
+    whitespace, and adds a final period if the text doesn't end with ``.``,
+    ``!`` or ``?``. This is presentation only: the description itself is never
+    shortened.
+
+    Args:
+        text: The raw model output. May be ``None``.
+
+    Returns:
+        The cleaned text, or ``""`` if nothing usable remains.
+    """
     text = THINK_RE.sub("", text or "")
     text = EMOJI_RE.sub("", text)
     text = re.sub(r"[*_`#>]+", "", text)
@@ -51,6 +75,15 @@ def clean_text(text: str) -> str:
 
 
 def _length_rule(max_chars: int) -> str:
+    """Build the length instruction line for ``PROMPT_TEMPLATE``.
+
+    Args:
+        max_chars: Character budget, or ``0`` for no limit.
+
+    Returns:
+        A bullet line asking for text within ``max_chars`` characters, or for two
+        or three complete sentences when there is no limit.
+    """
     if max_chars > 0:
         return (f"- The complete description MUST be {max_chars} characters or fewer, "
                 "counting spaces and punctuation. Write one or two complete sentences that fit "
@@ -60,6 +93,16 @@ def _length_rule(max_chars: int) -> str:
 
 
 def _limit_tokens(max_chars: int) -> int:
-    """Token ceiling derived from a character budget (~3 chars/token, plus slack).
-    Only stops runaway output; overshoot is fixed by a condense pass, never a cut."""
+    """Derive a generation token cap from a character budget.
+
+    Assumes roughly 3 characters per token plus slack. The cap only stops
+    runaway output; text that overshoots the budget is fixed by a condense pass,
+    never by cutting it.
+
+    Args:
+        max_chars: Character budget (positive).
+
+    Returns:
+        ``max_chars / 3 + 16`` tokens, but never fewer than 48.
+    """
     return max(48, int(max_chars / 3) + 16)

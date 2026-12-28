@@ -15,6 +15,12 @@ Environment (all optional):
     ALT_MAX_MB        25    (download size cap)
     ALT_MAX_EDGE      1028  (longest edge in px; never upscales)
     ALT_ALLOWED_EXT   jpg,jpeg,png,webp,gif,bmp,tif,tiff
+
+Attributes:
+    ENV: The resolved defaults, read once when this module is first imported.
+        Keys: ``host``, ``model``, ``keep_alive``, ``num_ctx``, ``num_predict``,
+        ``max_chars``, ``attempts``, ``timeout``, ``max_edge``, ``max_bytes``
+        and ``allowed_ext`` (a set of lowercase extensions without dots).
 """
 
 from __future__ import annotations
@@ -23,6 +29,15 @@ import os
 
 
 def _env(name: str, default):
+    """Read an environment variable, treating unset and empty the same.
+
+    Args:
+        name: Environment variable name.
+        default: Value returned when the variable is unset or an empty string.
+
+    Returns:
+        The variable's string value, or ``default`` unchanged (any type).
+    """
     value = os.environ.get(name)
     return default if value is None or value == "" else value
 
