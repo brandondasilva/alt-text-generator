@@ -1,0 +1,202 @@
+"""The end-to-end run: input -> validate -> download -> verify -> resize -> model.
+
+The description is always returned whole: nothing here ever slices the text or
+appends "...". A character limit is a constraint handed to the model — if a pass
+overshoots, the draft is fed back for a concise rewrite until it fits.
+"""
+
+from __future__ import annotations
+
+import base64
+import time
+
+from ._version import __version__
+from .config import ENV
+from .errors import ImageError, log
+from .imaging import prepare_image, sniff_image
+from .options import apply_options, parse_input, read_payload
+from .prompts import CONDENSE_TEMPLATE, PROMPT_TEMPLATE, _length_rule, _limit_tokens, clean_text
+from .providers.ollama import call_ollama
+from .sources import check_extension, fetch_image, validate_url
+
+
+def run(args) -> dict:
+    """Run one request described by a parsed argparse namespace.
+
+    Never raises: every failure is reported in the returned dict via
+    ``success``/``error``/``error_code``.
+    """
+    output = {
+        "success": False,
+        "alt_text": "",
+        "char_count": 0,
+        "max_chars": None,
+        "over_limit": False,
+        "complete": False,
+        "warning": None,
+        "error": None,
+        "error_code": None,
+        "source_url": None,
+        "model": None,
+        "version": __version__,
+        "image": {},
+        "ollama": {},
+        "attempts": [],
+        "effective_options": {},
+        "timings_ms": {},
+    }
+    started = time.perf_counter()
+
+    try:
+        # 1. input + options: JSON token, bare URL, and/or CLI flags
+        raw_payload = args.url_flag or args.url or read_payload()
+        url_raw, opts = parse_input(raw_payload)
+        apply_options(args, opts)
+
+        output["model"] = args.model
+        output["max_chars"] = args.max_chars or None
+        output["effective_options"] = {
+            "max_chars": args.max_chars or None,
+            "context": args.context or None,
+            "attempts": args.attempts,
+            "max_edge": args.max_edge,
+            "num_ctx": args.num_ctx,
+            "num_predict": args.num_predict,
+            "timeout": args.timeout,
+            "keep_alive": args.keep_alive,
+            "host": args.host,
+            "model": args.model,
+            "dry_run": bool(args.dry_run),
+        }
+
+        url = validate_url(url_raw)
+        output["source_url"] = url
+        declared_ext, decision = check_extension(url)
+
+        # 2. download (size-capped stream, memory only)
+        t0 = time.perf_counter()
+        image_bytes, ctype, final_url = fetch_image(url, ENV["max_bytes"])
+        output["timings_ms"]["download"] = round((time.perf_counter() - t0) * 1000)
+
+        # 3. confirm by file signature, not just by URL
+        sniffed = sniff_image(image_bytes[:16])
+        if sniffed is None:
+            raise ImageError(
+                "not_an_image",
+                f"downloaded bytes are not a recognised image (Content-Type '{ctype or 'none'}')",
+            )
+        if decision == "unsniffed" and sniffed not in ENV["allowed_ext"]:
+            raise ImageError("unsupported_type", f"actual format '{sniffed}' is not in the allowlist")
+        output["source_url"] = final_url or url
+
+        # 4. downscale for the model
+        t0 = time.perf_counter()
+        prepared, meta = prepare_image(image_bytes, args.max_edge)
+        meta["source_format"] = meta.get("source_format") or sniffed.upper()
+        meta["content_type"] = ctype or None
+        meta["declared_ext"] = declared_ext
+        output["image"] = meta
+        output["timings_ms"]["resize"] = round((time.perf_counter() - t0) * 1000)
+
+        if args.dry_run:
+            output["success"] = True
+            output["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000)
+            return output
+
+        # 5. generate, then condense if the model overshoots the requested budget
+        hint = f"- Context hint: {args.context.strip()}.\n" if args.context.strip() else ""
+        prompt = PROMPT_TEMPLATE.format(length_rule=_length_rule(args.max_chars), extra=hint)
+        image_b64 = base64.b64encode(prepared).decode("ascii")
+        num_predict = _limit_tokens(args.max_chars) if args.max_chars else args.num_predict
+        num_ctx = args.num_ctx
+
+        text, metrics = "", {}
+        model_started = time.perf_counter()
+
+        for attempt in range(1, args.attempts + 1):
+            fresh = attempt == 1
+            if fresh:
+                raw, metrics = call_ollama(
+                    prompt, image_b64=image_b64, model=args.model, host=args.host,
+                    keep_alive=args.keep_alive, timeout=args.timeout,
+                    num_ctx=num_ctx, num_predict=num_predict,
+                )
+            elif args.max_chars:
+                # text-only rewrite of our own draft — no image, no vision prefill cost
+                raw, metrics = call_ollama(
+                    CONDENSE_TEMPLATE.format(max_chars=args.max_chars, draft=text),
+                    image_b64=None, model=args.model, host=args.host,
+                    keep_alive=args.keep_alive, timeout=args.timeout,
+                    num_ctx=max(2048, num_ctx), num_predict=num_predict, temperature=0.15,
+                )
+            else:
+                # no limit set: the only stop can be the context window, so widen it
+                num_ctx *= 2
+                raw, metrics = call_ollama(
+                    prompt, image_b64=image_b64, model=args.model, host=args.host,
+                    keep_alive=args.keep_alive, timeout=args.timeout,
+                    num_ctx=num_ctx, num_predict=num_predict,
+                )
+
+            candidate = clean_text(raw)
+            fits = not args.max_chars or len(candidate) <= args.max_chars
+            finished = metrics.get("done_reason") != "length"
+            metrics.update({
+                "attempt": attempt,
+                "chars": len(candidate),
+                "fit": fits,
+                "kind": "generate" if fresh else "condense",
+            })
+            output["attempts"].append({
+                k: metrics.get(k) for k in
+                ("attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms")
+            })
+
+            if candidate:
+                text = candidate
+            if text and fits and finished:
+                break
+
+            if (time.perf_counter() - model_started) > args.timeout * 1.5:
+                log("stopping retries — time budget spent")
+                break
+
+        output["timings_ms"]["model"] = round((time.perf_counter() - model_started) * 1000)
+        output["ollama"] = metrics
+
+        # 6. return the text exactly as produced — no cap, no cut, no ellipsis
+        if not text:
+            raise ImageError("empty_response", "model returned no usable description")
+
+        output["alt_text"] = text
+        output["char_count"] = len(text)
+        output["complete"] = metrics.get("done_reason") != "length"
+
+        if args.max_chars and len(text) > args.max_chars:
+            output["over_limit"] = True
+            output["warning"] = (
+                f"model did not fit the {args.max_chars}-char budget after "
+                f"{len(output['attempts'])} attempt(s); returned the full {len(text)} chars "
+                "untruncated — raise --attempts or loosen --max-chars"
+            )
+            log(output["warning"])
+        elif not output["complete"]:
+            output["warning"] = (
+                f"generation ended at the context limit (num_ctx={metrics.get('num_ctx')}); "
+                "text is complete as returned but may be shorter than intended"
+            )
+            log(output["warning"])
+
+        output["success"] = True
+
+    except ImageError as exc:
+        output["error"] = str(exc)
+        output["error_code"] = exc.code
+        log(f"{exc.code}: {exc}")
+    except Exception as exc:  # noqa: BLE001 — never raise into the caller
+        output["error"] = f"{type(exc).__name__}: {exc}"
+        output["error_code"] = "unexpected"
+        log(output["error"])
+
+    output["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000)
+    return output
