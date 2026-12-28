@@ -1,3 +1,5 @@
+"""Tests for input parsing and option precedence (``options`` module)."""
+
 import pytest
 
 from alt_text_generator.cli import parse_args
@@ -7,49 +9,62 @@ from alt_text_generator.options import apply_options, parse_input
 
 
 class TestParseInput:
+    """``parse_input``: bare URLs, JSON payloads and malformed input."""
+
     def test_bare_url(self):
+        """A plain URL comes back unchanged with no options."""
         assert parse_input("https://x.test/a.jpg") == ("https://x.test/a.jpg", {})
 
     def test_strips_wrapping_quotes(self):
+        """Single or double quotes added by a shell are removed."""
         assert parse_input("'https://x.test/a.jpg'")[0] == "https://x.test/a.jpg"
         assert parse_input('"https://x.test/a.jpg"')[0] == "https://x.test/a.jpg"
 
     def test_json_object(self):
+        """A JSON object yields its URL and keeps the other keys as options."""
         url, opts = parse_input('{"url": "https://x.test/a.jpg", "max_chars": 125}')
         assert url == "https://x.test/a.jpg"
         assert opts["max_chars"] == 125
 
     @pytest.mark.parametrize("key", ["url", "image_url", "thumbnail", "value", "payload"])
     def test_url_key_aliases(self, key):
+        """Every supported key name can carry the URL; whitespace is trimmed."""
         assert parse_input(f'{{"{key}": " https://x.test/a.jpg "}}')[0] == "https://x.test/a.jpg"
 
     def test_url_key_priority(self):
+        """``url`` wins over later aliases when several are present."""
         url, _ = parse_input('{"thumbnail": "https://x.test/t.jpg", "url": "https://x.test/u.jpg"}')
         assert url == "https://x.test/u.jpg"
 
     @pytest.mark.parametrize("raw", [None, "", "   ", "{}", '{"url": ""}', '{"url": 5}'])
     def test_missing_url(self, raw):
+        """Empty input or a payload without a usable URL is ``invalid_url``."""
         with pytest.raises(ImageError) as e:
             parse_input(raw)
         assert e.value.code == "invalid_url"
 
     def test_invalid_json(self):
+        """Text that starts with ``{`` but isn't JSON gets a clear error."""
         with pytest.raises(ImageError, match="not valid JSON"):
             parse_input("{not json")
 
     def test_json_not_object(self):
-        # A JSON array doesn't start with "{", so it is treated as a bare URL string.
+        """A JSON array isn't parsed as JSON; it is treated as a bare URL string."""
         assert parse_input('["https://x.test/a.jpg"]')[1] == {}
 
 
 def resolved(argv, opts):
+    """Parse ``argv`` (after a dummy URL), apply ``opts``, and return the namespace."""
     args = parse_args(["https://x.test/a.jpg", *argv])
     apply_options(args, opts)
     return args
 
 
 class TestApplyOptions:
+    """``apply_options``: precedence, type casting and clamping."""
+
     def test_defaults_come_from_env(self):
+        """With no flags or payload, values fall back to ``ENV``."""
         a = resolved([], {})
         assert a.max_chars == 0
         assert a.context == ""
@@ -59,39 +74,48 @@ class TestApplyOptions:
         assert a.dry_run is False
 
     def test_payload_fills_unset_flags(self):
+        """Payload values are cast to the right type and fill unset options."""
         a = resolved([], {"max_chars": "125", "model": "llava", "context": " gig "})
         assert a.max_chars == 125
         assert a.model == "llava"
         assert a.context == "gig"
 
     def test_cli_flag_beats_payload(self):
+        """An explicit CLI flag overrides the same key in the payload."""
         a = resolved(["--max-chars", "100", "--context", "cli"], {"max_chars": 125, "context": "p"})
         assert a.max_chars == 100
         assert a.context == "cli"
 
     def test_minimums_are_clamped(self):
+        """Values below an option's minimum are raised to that minimum."""
         a = resolved([], {"attempts": 0, "max_edge": 10, "num_ctx": 1, "timeout": 1})
         assert (a.attempts, a.max_edge, a.num_ctx, a.timeout) == (1, 64, 1024, 5)
 
     def test_negative_num_predict_means_unlimited(self):
+        """Any negative ``num_predict`` is normalised to ``-1``."""
         assert resolved([], {"num_predict": -50}).num_predict == -1
 
     @pytest.mark.parametrize("value", [0, "0", False, True])
     def test_max_chars_explicit_no_limit(self, value):
+        """``0``, ``"0"`` and booleans all mean no character limit."""
         assert resolved([], {"max_chars": value}).max_chars == 0
 
     def test_bad_type_raises(self):
+        """A value that can't be cast raises ``invalid_url`` naming the key."""
         with pytest.raises(ImageError, match="max_chars must be a int"):
             resolved([], {"max_chars": "lots"})
 
     def test_empty_and_none_payload_values_ignored(self):
+        """Empty strings and ``None`` in the payload count as not set."""
         a = resolved([], {"model": "", "attempts": None})
         assert a.model == ENV["model"]
         assert a.attempts == ENV["attempts"]
 
     def test_payload_dry_run(self):
+        """Only a literal ``true`` in the payload turns on dry run."""
         assert resolved([], {"dry_run": True}).dry_run is True
         assert resolved([], {"dry_run": "yes"}).dry_run is False
 
     def test_host_trailing_slash_stripped(self):
+        """A trailing slash on the host is removed."""
         assert resolved([], {"host": "http://h:1/"}).host == "http://h:1"

@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Brandon Da Silva" }]
 keywords = ["alt-text", "accessibility", "a11y", "image-description", "ollama", "vision"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
@@ -53,8 +53,11 @@ target-version = "py310"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP"]
+select = ["E", "F", "W", "I", "B", "UP", "D"]  # D = docstrings (pydocstyle)
 ignore = ["E221", "E241"]  # column-aligned tables in options.py
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "src/alt_text_generator/prompts.py" = ["E501"]  # prompt text is sent verbatim

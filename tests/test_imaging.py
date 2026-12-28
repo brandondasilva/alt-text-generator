@@ -1,3 +1,5 @@
+"""Tests for signature sniffing and resizing (``imaging`` module)."""
+
 import io
 
 import pytest
@@ -9,32 +11,42 @@ from conftest import make_image
 
 
 class TestSniff:
+    """``sniff_image``: recognising real file types from leading bytes."""
+
     @pytest.mark.parametrize("fmt, kind", [
         ("JPEG", "jpeg"), ("PNG", "png"), ("GIF", "gif"),
         ("BMP", "bmp"), ("TIFF", "tiff"), ("WEBP", "webp"),
     ])
     def test_real_images(self, fmt, kind):
+        """Each supported format is identified from bytes Pillow wrote."""
         assert sniff_image(make_image(fmt)[:16]) == kind
 
     def test_html_is_unknown(self):
+        """An HTML page returns ``None`` (not an image)."""
         assert sniff_image(b"<!DOCTYPE html>") is None
 
     def test_video_container(self):
+        """MP4/MOV bytes raise ``unsupported_type``."""
         with pytest.raises(ImageError, match="video container") as e:
             sniff_image(b"\x00\x00\x00\x18ftypmp42")
         assert e.value.code == "unsupported_type"
 
     def test_pdf(self):
+        """PDF bytes raise ``unsupported_type``."""
         with pytest.raises(ImageError, match="PDF"):
             sniff_image(b"%PDF-1.7\n")
 
 
 def decode(data: bytes) -> Image.Image:
+    """Open encoded image bytes with Pillow."""
     return Image.open(io.BytesIO(data))
 
 
 class TestPrepareImage:
+    """``prepare_image``: orientation, resizing and re-encoding."""
+
     def test_downscales_long_edge(self):
+        """The longer side is shrunk to ``max_edge``, keeping the aspect ratio."""
         out, meta = prepare_image(make_image("PNG", (2000, 1000)), 1000)
         assert decode(out).size == (1000, 500)
         assert meta["resized"] is True
@@ -43,12 +55,14 @@ class TestPrepareImage:
         assert meta["source_format"] == "PNG"
 
     def test_never_upscales(self):
+        """Images already within ``max_edge`` keep their size."""
         out, meta = prepare_image(make_image("PNG", (100, 50)), 1000)
         assert decode(out).size == (100, 50)
         assert meta["resized"] is False
         assert meta["scale"] == 1.0
 
     def test_output_is_rgb_jpeg(self):
+        """Output is always an RGB JPEG, and ``meta['bytes']`` matches its size."""
         out, meta = prepare_image(make_image("PNG", mode="RGBA"), 512)
         img = decode(out)
         assert img.format == "JPEG"
@@ -56,11 +70,13 @@ class TestPrepareImage:
         assert meta["bytes"] == len(out)
 
     def test_transparency_flattened_on_white(self):
+        """50% transparent black becomes mid-grey on a white background."""
         out, _ = prepare_image(make_image("PNG", (8, 8), mode="RGBA", color=(0, 0, 0)), 512)
         r, g, b = decode(out).getpixel((4, 4))
         assert 110 < r < 145 and 110 < g < 145 and 110 < b < 145  # 50% black over white
 
     def test_exif_orientation_applied(self):
+        """An EXIF rotate-90 tag swaps width and height in the output."""
         img = Image.new("RGB", (40, 20))
         exif = img.getexif()
         exif[0x0112] = 6  # rotate 90° CW on display
@@ -70,6 +86,7 @@ class TestPrepareImage:
         assert decode(out).size == (20, 40)
 
     def test_garbage_bytes(self):
+        """Bytes with a JPEG header but no real image are ``not_an_image``."""
         with pytest.raises(ImageError) as e:
             prepare_image(b"\xff\xd8\xffnot really a jpeg", 512)
         assert e.value.code == "not_an_image"

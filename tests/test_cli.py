@@ -17,6 +17,7 @@ ENTRY_POINTS = {
 
 
 def clean_env():
+    """Copy of the environment without ``ALT_*``/``OLLAMA_*`` overrides, with ./src importable."""
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("ALT_", "OLLAMA_"))}
     env["PYTHONPATH"] = str(ROOT / "src")
@@ -24,6 +25,17 @@ def clean_env():
 
 
 def invoke(cmd, *args, stdin=None, cwd=None):
+    """Run a command in a subprocess with ``clean_env``.
+
+    Args:
+        cmd: The base command (an ``ENTRY_POINTS`` value).
+        *args: Extra arguments.
+        stdin: Text to pipe to stdin, if any.
+        cwd: Working directory; defaults to the repo root.
+
+    Returns:
+        The ``subprocess.CompletedProcess`` with text stdout/stderr.
+    """
     proc = subprocess.run(
         [*cmd, *args], input=stdin, capture_output=True, text=True,
         env=clean_env(), cwd=cwd or ROOT, timeout=60,
@@ -33,6 +45,7 @@ def invoke(cmd, *args, stdin=None, cwd=None):
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
 def test_argv_url(server, entry):
+    """A URL argument prints the JSON result with no trailing newline."""
     server.ollama_replies = [{"response": "A red rectangle.", "done_reason": "stop"}]
     proc = invoke(ENTRY_POINTS[entry], server.url("/photo.jpg"), "--host", server.base)
     assert proc.returncode == 0
@@ -44,6 +57,7 @@ def test_argv_url(server, entry):
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
 def test_stdin_payload(server, entry):
+    """A JSON payload piped to stdin is read and applied."""
     payload = json.dumps({"url": server.url("/photo.jpg"), "dry_run": True})
     proc = invoke(ENTRY_POINTS[entry], stdin=payload)
     out = json.loads(proc.stdout)
@@ -52,6 +66,7 @@ def test_stdin_payload(server, entry):
 
 
 def test_failure_still_exits_zero(server):
+    """Errors exit 0 with the error in the JSON and a log line on stderr."""
     proc = invoke(ENTRY_POINTS["module"], server.url("/missing.jpg"))
     assert proc.returncode == 0
     assert json.loads(proc.stdout)["error_code"] == "download_failed"
@@ -71,6 +86,7 @@ def test_root_script_runs_from_another_directory(server, tmp_path):
 
 
 def test_version_flag():
+    """``--version`` prints the package version."""
     from alt_text_generator import __version__
     proc = invoke(ENTRY_POINTS["module"], "--version")
     assert __version__ in proc.stdout
