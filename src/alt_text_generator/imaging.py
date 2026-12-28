@@ -34,14 +34,14 @@ try:
 
     pillow_heif.register_heif_opener()
     _HAS_HEIF = True
-except Exception:  # noqa: BLE001 — not installed, or no Pillow for it to register with
+except Exception:  # noqa: BLE001 - not installed, or no Pillow for it to register with
     _HAS_HEIF = False
 
 try:
     from PIL import features as _pil_features
 
     _HAS_AVIF = bool(_pil_features.check("avif"))
-except Exception:  # noqa: BLE001 — older Pillow without the AVIF feature flag
+except Exception:  # noqa: BLE001 - older Pillow without the AVIF feature flag
     _HAS_AVIF = False
 
 HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
@@ -175,5 +175,5 @@ def prepare_image(raw: bytes, max_edge: int) -> tuple[bytes, dict]:
         raise
     except Exception as exc:
         raise ImageError(
-            "not_an_image", f"could not decode image data — {type(exc).__name__}: {exc}"
+            "not_an_image", f"could not decode image data - {type(exc).__name__}: {exc}"
         ) from None

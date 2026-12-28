@@ -77,6 +77,9 @@ def parse_args(argv):
                       help="0 = no limit; >0 = the model must produce text that fits, never cut "
                            "afterwards (env ALT_MAX_CHARS, default 0)")
     text.add_argument("--context", default=None, help="optional hint, e.g. 'concert photography'")
+    text.add_argument("--allow-unicode", action="store_true", default=None,
+                      help="keep accents, other scripts and typographic punctuation; by default the "
+                           "alt text is plain ASCII (env ALT_ALLOW_UNICODE)")
     text.add_argument("--attempts", type=int, default=None,
                       help=f"max model calls when fitting --max-chars "
                            f"(env ALT_ATTEMPTS, default {d['attempts']})")

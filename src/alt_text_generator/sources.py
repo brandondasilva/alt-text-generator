@@ -259,7 +259,7 @@ def validate_url(raw: str) -> str:
     if parsed.scheme.lower() not in ("http", "https"):
         raise ImageError(
             "invalid_url",
-            f"unsupported scheme '{parsed.scheme or 'none'}' — use http(s), file, data, or a file path",
+            f"unsupported scheme '{parsed.scheme or 'none'}' - use http(s), file, data, or a file path",
         )
     if not parsed.netloc:
         raise ImageError("invalid_url", "URL has no host")
@@ -320,7 +320,7 @@ def check_ext(ext: str | None, allowed_ext: set[str]) -> tuple[str | None, str]:
     if ext in optional_decoder_exts():
         raise ImageError("unsupported_type", f".{ext} is not in the allowed formats (ALT_ALLOWED_EXT)")
     if ext in UNSUPPORTED_IMAGE_EXT:
-        raise ImageError("unsupported_type", f".{ext} rejected — {UNSUPPORTED_IMAGE_EXT[ext]}")
+        raise ImageError("unsupported_type", f".{ext} rejected - {UNSUPPORTED_IMAGE_EXT[ext]}")
     if ext in NON_IMAGE_EXT:
         raise ImageError("unsupported_type", f"'.{ext}' is not an image file")
     return (ext or None), "unsniffed"
@@ -451,7 +451,7 @@ def _too_large(max_bytes: int, tip: str) -> ImageError:
     """
     return ImageError(
         "too_large",
-        f"image exceeds {max_bytes / (1024 * 1024):g}MB cap — raise --max-mb/ALT_MAX_MB or {tip}",
+        f"image exceeds {max_bytes / (1024 * 1024):g}MB cap - raise --max-mb/ALT_MAX_MB or {tip}",
     )
 
 
@@ -499,9 +499,9 @@ def fetch_image(url: str, max_bytes: int, timeout: float = 60.0, *,
                     raise _too_large(max_bytes, "pass a smaller/thumbnail URL")
                 chunks.append(chunk)
     except urllib.error.HTTPError as exc:
-        raise ImageError("download_failed", f"HTTP {exc.code} fetching image — {exc.reason}") from None
+        raise ImageError("download_failed", f"HTTP {exc.code} fetching image - {exc.reason}") from None
     except urllib.error.URLError as exc:
-        raise ImageError("download_failed", f"cannot reach host — {exc.reason}") from None
+        raise ImageError("download_failed", f"cannot reach host - {exc.reason}") from None
     except TimeoutError:
         raise ImageError("download_failed", "timed out downloading image") from None
 
@@ -509,7 +509,7 @@ def fetch_image(url: str, max_bytes: int, timeout: float = 60.0, *,
     if not data:
         raise ImageError("download_failed", "server returned 0 bytes")
     if not ctype.startswith("image"):
-        log(f"warning: Content-Type is '{ctype or 'none'}' — verifying bytes instead")
+        log(f"warning: Content-Type is '{ctype or 'none'}' - verifying bytes instead")
     return data, ctype, final_url
 
 
@@ -540,10 +540,10 @@ def read_file(path: str, max_bytes: int, *, original: str | None = None) -> tupl
     except FileNotFoundError:
         hint = ""
         if original and _LOOKS_LIKE_DOMAIN_RE.match(original):
-            hint = " — if this is a web address, include https://"
+            hint = " - if this is a web address, include https://"
         raise ImageError("file_not_found", f"no such file: {path}{hint}") from None
     except OSError as exc:
-        raise ImageError("file_unreadable", f"cannot access {path} — {exc.strerror}") from None
+        raise ImageError("file_unreadable", f"cannot access {path} - {exc.strerror}") from None
 
     if stat.S_ISDIR(info.st_mode):
         raise ImageError("file_unreadable", f"{path} is a directory, not an image file")
@@ -556,7 +556,7 @@ def read_file(path: str, max_bytes: int, *, original: str | None = None) -> tupl
         with open(path, "rb") as fh:
             data = fh.read(max_bytes + 1)
     except OSError as exc:
-        raise ImageError("file_unreadable", f"cannot read {path} — {exc.strerror}") from None
+        raise ImageError("file_unreadable", f"cannot read {path} - {exc.strerror}") from None
 
     if len(data) > max_bytes:
         raise _too_large(max_bytes, "use a smaller image")

@@ -1,7 +1,7 @@
 """The end-to-end run: input -> resolve -> load -> verify -> resize -> model.
 
 The description is always returned whole: nothing here ever slices the text or
-appends "...". A character limit is a constraint handed to the model — if a pass
+appends "...". A character limit is a constraint handed to the model - if a pass
 overshoots, the draft is fed back for a concise rewrite until it fits.
 """
 
@@ -15,7 +15,14 @@ from .config import load_env, mb_to_bytes
 from .errors import ImageError, log
 from .imaging import prepare_image, sniff_image
 from .options import apply_options, parse_input, read_payload
-from .prompts import CONDENSE_TEMPLATE, PROMPT_TEMPLATE, _length_rule, _limit_tokens, clean_text
+from .prompts import (
+    CONDENSE_TEMPLATE,
+    PROMPT_TEMPLATE,
+    _charset_rule,
+    _length_rule,
+    _limit_tokens,
+    clean_text,
+)
 from .providers.ollama import call_ollama
 from .sources import (
     check_detected_format,
@@ -39,7 +46,8 @@ def run(args) -> dict:
     When ``max_chars`` is set and the first description overshoots, it is fed
     back for text-only condense passes, up to ``attempts`` model calls in total.
     With no limit, a reply cut off by the context window is retried with the
-    window doubled. The final text is never truncated. Unless ``num_predict``
+    window doubled. The final text is never truncated, and is plain ASCII
+    unless ``allow_unicode`` is set. Unless ``num_predict``
     is set explicitly, generation is unlimited, or capped by a token budget
     derived from ``max_chars`` when one is set.
 
@@ -118,6 +126,7 @@ def run(args) -> dict:
             "model": args.model,
             "block_private_urls": args.block_private_urls,
             "block_local_files": args.block_local_files,
+            "allow_unicode": args.allow_unicode,
             "dry_run": bool(args.dry_run),
         }
 
@@ -162,7 +171,10 @@ def run(args) -> dict:
 
         # 5. generate, then condense if the model overshoots the requested budget
         hint = f"- Context hint: {args.context.strip()}.\n" if args.context.strip() else ""
-        prompt = PROMPT_TEMPLATE.format(length_rule=_length_rule(args.max_chars), extra=hint)
+        charset_rule = _charset_rule(args.allow_unicode)
+        prompt = PROMPT_TEMPLATE.format(
+            length_rule=_length_rule(args.max_chars), charset_rule=charset_rule, extra=hint
+        )
         image_b64 = base64.b64encode(prepared).decode("ascii")
         num_ctx = args.num_ctx
 
@@ -178,9 +190,11 @@ def run(args) -> dict:
                     num_ctx=num_ctx, num_predict=num_predict,
                 )
             elif args.max_chars:
-                # text-only rewrite of our own draft — no image, no vision prefill cost
+                # text-only rewrite of our own draft - no image, no vision prefill cost
                 raw, metrics = call_ollama(
-                    CONDENSE_TEMPLATE.format(max_chars=args.max_chars, draft=text),
+                    CONDENSE_TEMPLATE.format(
+                        max_chars=args.max_chars, charset_rule=charset_rule, draft=text
+                    ),
                     image_b64=None, model=args.model, host=args.host,
                     keep_alive=args.keep_alive, timeout=args.timeout,
                     num_ctx=max(2048, num_ctx), num_predict=num_predict, temperature=0.15,
@@ -194,7 +208,7 @@ def run(args) -> dict:
                     num_ctx=num_ctx, num_predict=num_predict,
                 )
 
-            candidate = clean_text(raw)
+            candidate = clean_text(raw, allow_unicode=args.allow_unicode)
             fits = not args.max_chars or len(candidate) <= args.max_chars
             finished = metrics.get("done_reason") != "length"
             metrics.update({
@@ -214,13 +228,13 @@ def run(args) -> dict:
                 break
 
             if (time.perf_counter() - model_started) > args.timeout * 1.5:
-                log("stopping retries — time budget spent")
+                log("stopping retries - time budget spent")
                 break
 
         output["timings_ms"]["model"] = round((time.perf_counter() - model_started) * 1000)
         output["ollama"] = metrics
 
-        # 6. return the text exactly as produced — no cap, no cut, no ellipsis
+        # 6. return the text exactly as produced - no cap, no cut, no ellipsis
         if not text:
             raise ImageError("empty_response", "model returned no usable description")
 
@@ -233,7 +247,7 @@ def run(args) -> dict:
             output["warning"] = (
                 f"model did not fit the {args.max_chars}-char budget after "
                 f"{len(output['attempts'])} attempt(s); returned the full {len(text)} chars "
-                "untruncated — raise --attempts or loosen --max-chars"
+                "untruncated - raise --attempts or loosen --max-chars"
             )
             log(output["warning"])
         elif not output["complete"]:
@@ -249,7 +263,7 @@ def run(args) -> dict:
         output["error"] = str(exc)
         output["error_code"] = exc.code
         log(f"{exc.code}: {exc}")
-    except Exception as exc:  # noqa: BLE001 — never raise into the caller
+    except Exception as exc:  # noqa: BLE001 - never raise into the caller
         output["error"] = f"{type(exc).__name__}: {exc}"
         output["error_code"] = "unexpected"
         log(output["error"])

@@ -2,10 +2,15 @@
 
 Attributes:
     PROMPT_TEMPLATE: The main describe-this-image prompt. Placeholders:
-        ``{length_rule}`` (from ``_length_rule``) and ``{extra}`` (an optional
-        context-hint line, or empty).
+        ``{length_rule}`` (from ``_length_rule``), ``{charset_rule}`` (from
+        ``_charset_rule``) and ``{extra}`` (an optional context-hint line, or
+        empty).
     CONDENSE_TEMPLATE: Text-only prompt that rewrites an over-long draft.
-        Placeholders: ``{max_chars}`` and ``{draft}``.
+        Placeholders: ``{max_chars}``, ``{charset_rule}`` and ``{draft}``.
+    ASCII_RULE: The prompt line asking for plain ASCII output.
+    ASCII_REPLACEMENTS: Characters with a sensible ASCII spelling that Unicode
+        decomposition doesn't provide: typographic quotes, dashes and spaces,
+        the ellipsis, common symbols, and letters such as ``ß`` and ``ø``.
     THINK_RE: Matches ``<think>``/``<thinking>`` reasoning blocks, closed or not.
     PREFIX_RE: Matches a leading "Alt text:" / "Description -" style label.
     EMOJI_RE: Matches emoji in all their forms: pictographs, symbols shown as
@@ -20,6 +25,7 @@ Attributes:
 from __future__ import annotations
 
 import re
+import unicodedata
 
 PROMPT_TEMPLATE = """You are writing alt text for an image that will be published on a website and social media.
 
@@ -30,6 +36,7 @@ Describe this image in plain, descriptive language following these rules:
 {length_rule}
 - Never begin with "Image of", "Photo of", "Picture of", "A photograph showing" or similar framing.
 - Never use emoji or emoticons, even if the image contains them; describe them in words if they matter.
+{charset_rule}
 - No hashtags, quotation marks, markdown, or trailing commentary.
 - Do not invent names, locations, brands, or identities you cannot actually see.
 {extra}
@@ -46,6 +53,7 @@ Rules:
 - Keep the most important visible details: main subject, action, setting, and the kind of image if the draft names it (e.g. screenshot, chart).
 - Plain descriptive language. No framing like "Image of", no hashtags, no quotes.
 - Never use emoji or emoticons.
+{charset_rule}
 - Do not add facts that are not in the draft.
 Return only the rewritten description, nothing else."""
 
@@ -66,21 +74,78 @@ EMOJI_RE = re.compile(
     r"|[\u200D\uFE0E\uFE0F\u20E3]"           # joiners and selectors left over
 )
 SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,!?;:])")
+
+ASCII_RULE = ("- Write in plain ASCII only: straight quotes and apostrophes, hyphens instead of dashes, "
+              "three dots instead of an ellipsis character, and letters without accents.")
+
+ASCII_REPLACEMENTS = {
+    **dict.fromkeys("\u2018\u2019\u201A\u201B\u2032\u00B4", "'"),     # ‘ ’ ‚ ‛ ′ ´
+    **dict.fromkeys("\u201C\u201D\u201E\u201F\u2033\u00AB\u00BB", '"'),  # “ ” „ ‟ ″ « »
+    **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u2043", "-"),  # dashes, minus
+    **dict.fromkeys("\u00A0\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009"
+                    "\u200A\u202F\u205F\u3000", " "),                    # unusual spaces
+    **dict.fromkeys("\u200B\u200C\u2060\uFEFF\u00AD", ""),              # invisible characters
+    "\u2026": "...", "\u2022": "-", "\u00B7": " ", "\u2044": "/",
+    "\u00D7": "x", "\u00F7": "/", "\u00B1": "+/-", "\u00B0": " degrees ",
+    "\u00A9": "(c)", "\u00AE": "(R)", "\u2122": "TM",
+    "\u20AC": "EUR ", "\u00A3": "GBP ", "\u00A5": "JPY ", "\u00A2": "c",
+    "\u2192": "->", "\u2190": "<-", "\u2194": "<->",
+    "\u00DF": "ss", "\u00E6": "ae", "\u00C6": "AE", "\u0153": "oe", "\u0152": "OE",
+    "\u00F8": "o", "\u00D8": "O", "\u0111": "d", "\u0110": "D", "\u0142": "l", "\u0141": "L",
+    "\u00FE": "th", "\u00DE": "Th", "\u00F0": "d", "\u00D0": "D", "\u0131": "i",
+}
+_ASCII_TABLE = str.maketrans(ASCII_REPLACEMENTS)
+
+
+def to_ascii(text: str) -> str:
+    """Convert text to plain ASCII, keeping it as readable as possible.
+
+    Typographic punctuation and common symbols are replaced with their usual
+    ASCII spelling (``’`` -> ``'``, ``—`` -> ``-``, ``…`` -> ``...``, ``©`` ->
+    ``(c)``), accents are removed (``café`` -> ``cafe``), and anything left
+    without an ASCII equivalent, such as text in a non-Latin script, is
+    dropped. Whitespace is not collapsed here.
+
+    Args:
+        text: Any text.
+
+    Returns:
+        The text with every character in the ASCII range.
+    """
+    text = text.translate(_ASCII_TABLE)
+    text = unicodedata.normalize("NFKD", text).translate(_ASCII_TABLE)  # ½ -> 1⁄2 -> 1/2
+    return "".join(ch for ch in text if ord(ch) < 128)
+
+
+def _charset_rule(allow_unicode: bool) -> str:
+    """Build the character-set instruction line for the prompts.
+
+    Args:
+        allow_unicode: Whether non-ASCII characters are allowed in the output.
+
+    Returns:
+        ``ASCII_RULE``, or ``""`` when Unicode is allowed.
+    """
+    return "" if allow_unicode else ASCII_RULE
 ELLIPSIS_RE = re.compile(r"(?:\s*(?:\.{3,}|\u2026))+$")
 
 
-def clean_text(text: str) -> str:
+def clean_text(text: str, *, allow_unicode: bool = False) -> str:
     """Tidy a raw model reply into publishable alt text.
 
     Removes reasoning blocks, emoji (the prompt forbids them, but small models
     don't always comply), markdown symbols, curly quotes, a leading
     "Alt text:" style label, wrapping quotes and a trailing ellipsis, collapses
     whitespace, and adds a final period if the text doesn't end with ``.``,
-    ``!`` or ``?``. This is presentation only: the description itself is never
-    shortened.
+    ``!`` or ``?``. Unless ``allow_unicode`` is set, the result is converted to
+    plain ASCII with ``to_ascii``, because not every place alt text ends up
+    handles other characters. This is presentation only: the description
+    itself is never shortened.
 
     Args:
         text: The raw model output. May be ``None``.
+        allow_unicode: Keep non-ASCII characters (accents, other scripts,
+            typographic punctuation) instead of converting them.
 
     Returns:
         The cleaned text, or ``""`` if nothing usable remains.
@@ -88,6 +153,8 @@ def clean_text(text: str) -> str:
     text = THINK_RE.sub("", text or "")
     text = EMOJI_RE.sub("", text)
     text = re.sub(r"[*_`#>]+", "", text)
+    if not allow_unicode:
+        text = to_ascii(text)        # after markdown removal, so "->" from "→" survives
     text = " ".join(text.replace("\u201c", '"').replace("\u201d", '"').split())
     text = SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     text = PREFIX_RE.sub("", text).strip()

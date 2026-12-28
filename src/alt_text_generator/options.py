@@ -62,7 +62,7 @@ def parse_input(raw: str | None) -> tuple[str, dict]:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
             raise ImageError(
-                "invalid_url", f"payload starts with '{{' but is not valid JSON — {exc}"
+                "invalid_url", f"payload starts with '{{' but is not valid JSON - {exc}"
             ) from None
         if not isinstance(data, dict):
             raise ImageError("invalid_url", "JSON payload must be an object")
@@ -109,7 +109,7 @@ def read_payload(max_bytes: int) -> str | bytes | None:
     data = buffer.read(limit + 1)
     if len(data) > limit:
         raise ImageError(
-            "too_large", f"stdin exceeds {limit / (1024 * 1024):g}MB — raise --max-mb/ALT_MAX_MB"
+            "too_large", f"stdin exceeds {limit / (1024 * 1024):g}MB - raise --max-mb/ALT_MAX_MB"
         )
     if not data:
         return None
@@ -119,6 +119,30 @@ def read_payload(max_bytes: int) -> str | bytes | None:
         except UnicodeDecodeError:
             pass
     return data
+
+
+def boolean(value) -> bool:
+    """Read an on/off payload value: a JSON boolean, ``0``/``1``, or a word like ``"yes"``.
+
+    Args:
+        value: The payload value.
+
+    Returns:
+        The boolean it represents.
+
+    Raises:
+        ValueError: If the value isn't a recognisable boolean.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    lowered = str(value).strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(value)
 
 
 # key -> (argparse attribute, caster, minimum). minimum=None means no clamping.
@@ -134,6 +158,7 @@ OPTION_SPEC = {
     "host":          ("host",          str,   None),
     "keep_alive":    ("keep_alive",    str,   None),
     "num_predict":   ("num_predict",   int,   None),
+    "allow_unicode": ("allow_unicode", boolean, None),
 }
 
 LOCKED_WHEN_BLOCKING = frozenset({"host"})

@@ -109,9 +109,9 @@ def _post_generate(host: str, payload: dict, timeout: float) -> dict:
         detail = exc.read().decode("utf-8", "replace")[:400]
         if exc.code == 400 and "think" in payload and "think" in detail.lower():
             raise _ThinkUnsupported() from None
-        raise ImageError("model_error", f"Ollama HTTP {exc.code} — {detail}") from None
+        raise ImageError("model_error", f"Ollama HTTP {exc.code} - {detail}") from None
     except urllib.error.URLError as exc:
-        raise ImageError("model_error", f"cannot reach Ollama at {host} — {exc.reason}") from None
+        raise ImageError("model_error", f"cannot reach Ollama at {host} - {exc.reason}") from None
     except TimeoutError:
         raise ImageError("model_error", f"model call exceeded {timeout:.0f}s") from None
     except ValueError:

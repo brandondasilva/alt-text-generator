@@ -21,6 +21,8 @@ Environment (all optional):
     ALT_BLOCK_PRIVATE_URLS  0     (1 = refuse image URLs on private/internal networks)
     ALT_BLOCK_LOCAL_FILES   0     (1 = refuse local file paths and file:// URLs)
     ALT_EXIT_ZERO           0     (1 = exit with status 0 even when the request fails)
+    ALT_ALLOW_UNICODE       0     (1 = keep accents, other scripts and typographic
+                                  punctuation; by default alt text is plain ASCII)
 
 Booleans accept 1/0, true/false, yes/no and on/off, in any case.
 
@@ -62,6 +64,7 @@ DEFAULTS = {
     "block_private_urls": False,
     "block_local_files": False,
     "exit_zero": False,
+    "allow_unicode": False,
 }
 
 ENV_VARS = {
@@ -80,6 +83,7 @@ ENV_VARS = {
     "block_private_urls": "ALT_BLOCK_PRIVATE_URLS",
     "block_local_files": "ALT_BLOCK_LOCAL_FILES",
     "exit_zero": "ALT_EXIT_ZERO",
+    "allow_unicode": "ALT_ALLOW_UNICODE",
 }
 
 BASE_ALLOWED_EXT = frozenset({"jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"})
@@ -150,6 +154,7 @@ def load_env(environ: Mapping[str, str] | None = None) -> dict:
         "block_private_urls": parse_bool(raw("block_private_urls"), "block_private_urls"),
         "block_local_files": parse_bool(raw("block_local_files"), "block_local_files"),
         "exit_zero": parse_bool(raw("exit_zero"), "exit_zero"),
+        "allow_unicode": parse_bool(raw("allow_unicode"), "allow_unicode"),
     }
     settings["max_bytes"] = mb_to_bytes(settings["max_mb"])
     return settings
