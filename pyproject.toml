@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "alt-text-generator"
+dynamic = ["version"]
+description = "Generate complete, length-aware alt text for images using a vision model."
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Brandon Da Silva" }]
+keywords = ["alt-text", "accessibility", "a11y", "image-description", "ollama", "vision"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Text Processing",
+]
+dependencies = ["Pillow>=10.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+alt-text = "alt_text_generator.cli:run"
+
+[tool.hatch.version]
+path = "src/alt_text_generator/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/alt_text_generator"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E221", "E241"]  # column-aligned tables in options.py
+
+[tool.ruff.lint.per-file-ignores]
+"src/alt_text_generator/prompts.py" = ["E501"]  # prompt text is sent verbatim
