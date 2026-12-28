@@ -11,6 +11,9 @@ import pytest
 from conftest import make_image
 
 ROOT = Path(__file__).resolve().parent.parent
+# Run from tests/, not the repo root: there, `python -m alt_text_generator` would
+# find the legacy root script before the package and silently test that instead.
+WORKDIR = ROOT / "tests"
 
 ENTRY_POINTS = {
     "root_script": [sys.executable, str(ROOT / "alt_text_generator.py")],
@@ -33,14 +36,14 @@ def invoke(cmd, *args, stdin=None, cwd=None):
         cmd: The base command (an ``ENTRY_POINTS`` value).
         *args: Extra arguments.
         stdin: Text to pipe to stdin, if any.
-        cwd: Working directory; defaults to the repo root.
+        cwd: Working directory; defaults to ``WORKDIR``.
 
     Returns:
         The ``subprocess.CompletedProcess`` with text stdout/stderr.
     """
     proc = subprocess.run(
         [*cmd, *args], input=stdin, capture_output=True, text=True,
-        env=clean_env(), cwd=cwd or ROOT, timeout=60,
+        env=clean_env(), cwd=cwd or WORKDIR, timeout=60,
     )
     return proc
 
@@ -67,12 +70,44 @@ def test_stdin_payload(server, entry):
     assert out["effective_options"]["dry_run"] is True
 
 
-def test_failure_still_exits_zero(server):
-    """Errors exit 0 with the error in the JSON and a log line on stderr."""
+def test_failure_exits_one_with_json(server):
+    """Failures exit 1, still printing the JSON result and a log line on stderr."""
     proc = invoke(ENTRY_POINTS["module"], server.url("/missing.jpg"))
-    assert proc.returncode == 0
+    assert proc.returncode == 1
     assert json.loads(proc.stdout)["error_code"] == "download_failed"
     assert "[alt-text] download_failed" in proc.stderr
+
+
+def test_exit_zero_flag_and_env(server):
+    """``--exit-zero`` or ``ALT_EXIT_ZERO=1`` keep the old always-0 behaviour."""
+    assert invoke(ENTRY_POINTS["module"], server.url("/missing.jpg"), "--exit-zero").returncode == 0
+    env = clean_env() | {"ALT_EXIT_ZERO": "1"}
+    proc = subprocess.run([*ENTRY_POINTS["module"], server.url("/missing.jpg")],
+                          capture_output=True, text=True, env=env, cwd=WORKDIR, timeout=60)
+    assert proc.returncode == 0
+
+
+def test_root_script_always_exits_zero(server):
+    """The legacy script keeps exiting 0 on failure, as Node-RED flows expect."""
+    proc = invoke(ENTRY_POINTS["root_script"], server.url("/missing.jpg"))
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout)["success"] is False
+
+
+def test_bad_environment_still_prints_json():
+    """A malformed setting is reported as JSON, not a traceback."""
+    env = clean_env() | {"ALT_NUM_CTX": "lots"}
+    proc = subprocess.run([*ENTRY_POINTS["module"], "https://x.test/a.jpg"],
+                          capture_output=True, text=True, env=env, cwd=WORKDIR, timeout=60)
+    assert json.loads(proc.stdout)["error_code"] == "invalid_config"
+    assert "Traceback" not in proc.stderr
+
+
+def test_help_names_environment_variables():
+    """``--help`` documents the environment variable behind each option."""
+    out = invoke(ENTRY_POINTS["module"], "--help").stdout
+    for name in ("OLLAMA_HOST", "ALT_MAX_MB", "ALT_BLOCK_PRIVATE_URLS", "ALT_EXIT_ZERO"):
+        assert name in out
 
 
 def test_root_script_runs_from_another_directory(server, tmp_path):
@@ -87,6 +122,12 @@ def test_root_script_runs_from_another_directory(server, tmp_path):
     assert json.loads(proc.stdout)["success"] is True
 
 
+def test_module_entry_is_the_package():
+    """``python -m alt_text_generator`` runs the package, not the legacy script."""
+    proc = invoke(ENTRY_POINTS["module"], "https://x.test/a.svg")
+    assert proc.returncode == 1                        # the legacy script would exit 0
+
+
 def test_version_flag():
     """``--version`` prints the package version."""
     from alt_text_generator import __version__
@@ -99,7 +140,7 @@ def test_stdin_image_bytes(entry):
     """``alt-text < photo.jpg`` reads the image straight from stdin."""
     proc = subprocess.run(
         [*ENTRY_POINTS[entry], "--dry-run"], input=make_image("JPEG"),
-        capture_output=True, env=clean_env(), cwd=ROOT, timeout=60,
+        capture_output=True, env=clean_env(), cwd=WORKDIR, timeout=60,
     )
     out = json.loads(proc.stdout)
     assert (out["success"], out["source_type"]) == (True, "bytes")
@@ -109,7 +150,7 @@ def test_stdin_non_image_bytes():
     """Binary stdin that isn't an image is ``not_an_image``, not a garbled path."""
     proc = subprocess.run(
         [*ENTRY_POINTS["module"], "--dry-run"], input=b"\x00\x01\x02binary junk",
-        capture_output=True, env=clean_env(), cwd=ROOT, timeout=60,
+        capture_output=True, env=clean_env(), cwd=WORKDIR, timeout=60,
     )
     assert json.loads(proc.stdout)["error_code"] == "not_an_image"
 

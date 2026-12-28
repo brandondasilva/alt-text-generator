@@ -5,9 +5,13 @@ import io
 import pytest
 from PIL import Image
 
+from alt_text_generator import imaging
 from alt_text_generator.errors import ImageError
-from alt_text_generator.imaging import prepare_image, sniff_image
+from alt_text_generator.imaging import optional_decoder_exts, prepare_image, sniff_image
 from conftest import make_image
+
+HAS_HEIF = "heic" in optional_decoder_exts()
+HAS_AVIF = "avif" in optional_decoder_exts()
 
 
 class TestSniff:
@@ -24,6 +28,13 @@ class TestSniff:
     def test_html_is_unknown(self):
         """An HTML page returns ``None`` (not an image)."""
         assert sniff_image(b"<!DOCTYPE html>") is None
+
+    @pytest.mark.parametrize("brand, kind", [
+        (b"heic", "heic"), (b"heix", "heic"), (b"mif1", "heif"), (b"avif", "avif"), (b"avis", "avif"),
+    ])
+    def test_heif_and_avif_brands(self, brand, kind):
+        """HEIC/HEIF and AVIF are told apart from video by their ``ftyp`` brand."""
+        assert sniff_image(b"\x00\x00\x00\x18ftyp" + brand + b"\x00\x00\x00\x00") == kind
 
     def test_video_container(self):
         """MP4/MOV bytes raise ``unsupported_type``."""
@@ -90,3 +101,33 @@ class TestPrepareImage:
         with pytest.raises(ImageError) as e:
             prepare_image(b"\xff\xd8\xffnot really a jpeg", 512)
         assert e.value.code == "not_an_image"
+
+
+class TestOptionalDecoders:
+    """HEIC/HEIF (pillow-heif) and AVIF (Pillow) support, when installed."""
+
+    def test_reported_formats_follow_flags(self, monkeypatch):
+        """``optional_decoder_exts`` reflects which decoders loaded."""
+        monkeypatch.setattr(imaging, "_HAS_HEIF", True)
+        monkeypatch.setattr(imaging, "_HAS_AVIF", False)
+        assert optional_decoder_exts() == {"heic", "heif"}
+        monkeypatch.setattr(imaging, "_HAS_HEIF", False)
+        assert optional_decoder_exts() == set()
+
+    @pytest.mark.skipif(not HAS_HEIF, reason="pillow-heif not installed")
+    def test_heic_decodes(self):
+        """A real HEIC file is sniffed and resized like any other image."""
+        data = make_image("HEIF", (300, 200))
+        assert sniff_image(data[:16]) == "heic"
+        out, meta = prepare_image(data, 150)
+        assert decode(out).size == (150, 100)
+        assert meta["source_format"] == "HEIF"
+
+    @pytest.mark.skipif(not HAS_AVIF, reason="Pillow built without AVIF")
+    def test_avif_decodes(self):
+        """A real AVIF file is sniffed and resized like any other image."""
+        data = make_image("AVIF", (300, 200))
+        assert sniff_image(data[:16]) == "avif"
+        out, meta = prepare_image(data, 150)
+        assert decode(out).size == (150, 100)
+        assert meta["source_format"] == "AVIF"

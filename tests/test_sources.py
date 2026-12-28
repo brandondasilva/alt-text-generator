@@ -6,9 +6,14 @@ import urllib.parse
 
 import pytest
 
+from alt_text_generator import sources
+from alt_text_generator.config import BASE_ALLOWED_EXT
 from alt_text_generator.errors import ImageError
 from alt_text_generator.sources import (
+    check_detected_format,
+    check_ext,
     check_media_type,
+    check_source_policy,
     decode_data_url,
     fetch_image,
     gate_source,
@@ -49,9 +54,12 @@ class TestValidateUrl:
         assert e.value.code == "invalid_url"
 
 
-def gate(raw):
-    """Resolve ``raw`` and return the gate's decision."""
-    return gate_source(resolve_source(raw))
+BASE = set(BASE_ALLOWED_EXT)
+
+
+def gate(raw, allowed=BASE):
+    """Resolve ``raw`` and return the gate's decision for the ``allowed`` formats."""
+    return gate_source(resolve_source(raw), allowed)
 
 
 class TestGateUrl:
@@ -69,9 +77,9 @@ class TestGateUrl:
         """An unrecognised extension is left for the byte check."""
         assert gate("https://x.test/a.php") == "unsniffed"
 
-    @pytest.mark.parametrize("ext", ["heic", "avif", "svg", "ico"])
+    @pytest.mark.parametrize("ext", ["svg", "ico"])
     def test_known_unsupported_image(self, ext):
-        """HEIC, AVIF, SVG and ICO are rejected before downloading."""
+        """SVG and ICO are rejected before downloading."""
         with pytest.raises(ImageError, match="rejected") as e:
             gate(f"https://x.test/a.{ext}")
         assert e.value.code == "unsupported_type"
@@ -189,7 +197,7 @@ class TestResolveSource:
         src = resolve_source("data:image/webp;base64,AAAA")
         assert (src.source_type, src.location, src.declared_ext, src.media_type) == (
             "data", None, "webp", "image/webp")
-        assert gate_source(src) == "ok"
+        assert gate_source(src, BASE) == "ok"
 
     def test_data_url_non_image_rejected_at_gate(self):
         """A ``data:`` URL with a non-image media type is rejected by the gate."""
@@ -201,7 +209,7 @@ class TestResolveSource:
         """Raw bytes are a ``bytes`` source, always checked by signature."""
         src = resolve_source(b"\xff\xd8\xff")
         assert (src.source_type, src.location, src.value) == ("bytes", None, b"\xff\xd8\xff")
-        assert gate_source(src) == "unsniffed"
+        assert gate_source(src, BASE) == "unsniffed"
 
     def test_empty(self):
         """Empty or whitespace-only text is ``invalid_url``."""
@@ -218,18 +226,18 @@ class TestCheckMediaType:
     ])
     def test_known_types(self, media_type, ext):
         """Known image types map to their extension and pass."""
-        assert check_media_type(media_type) == (ext, "ok")
+        assert check_media_type(media_type, BASE) == (ext, "ok")
 
     @pytest.mark.parametrize("media_type", ["", "image/x-unknown"])
     def test_unknown_left_to_signature(self, media_type):
         """No type, or an unknown ``image/*`` type, is left for the signature check."""
-        assert check_media_type(media_type) == (None, "unsniffed")
+        assert check_media_type(media_type, BASE) == (None, "unsniffed")
 
     @pytest.mark.parametrize("media_type", ["text/html", "application/pdf", "image/heic", "image/svg+xml"])
     def test_rejected(self, media_type):
         """Non-image types and unsupported image types are rejected."""
         with pytest.raises(ImageError) as e:
-            check_media_type(media_type)
+            check_media_type(media_type, BASE)
         assert e.value.code == "unsupported_type"
 
 
@@ -377,3 +385,68 @@ class TestLoadSource:
         with pytest.raises(ImageError) as e:
             load_source(resolve_source(b""), 99)
         assert e.value.code == "invalid_url"
+
+
+class TestCheckExt:
+    """``check_ext``: allowlist decisions and the advice given for rejected formats."""
+
+    def test_optional_format_without_decoder(self, monkeypatch):
+        """HEIC/AVIF with no decoder installed explain how to enable them."""
+        monkeypatch.setattr(sources, "optional_decoder_exts", lambda: set())
+        with pytest.raises(ImageError, match=r"pip install 'alt-text-generator\[heif\]'"):
+            check_ext("heic", BASE)
+        with pytest.raises(ImageError, match="AVIF support"):
+            check_ext(".AVIF", BASE)
+
+    def test_optional_format_with_decoder_but_not_allowed(self, monkeypatch):
+        """A decodable format left out of the allowlist points at ALT_ALLOWED_EXT instead."""
+        monkeypatch.setattr(sources, "optional_decoder_exts", lambda: {"heic", "heif", "avif"})
+        with pytest.raises(ImageError, match="ALT_ALLOWED_EXT") as e:
+            check_ext("heic", BASE)
+        assert e.value.code == "unsupported_type"
+
+    def test_optional_format_allowed(self):
+        """Once in the allowlist, an optional format passes like any other."""
+        assert check_ext("heic", BASE | {"heic"}) == ("heic", "ok")
+
+
+class TestCheckDetectedFormat:
+    """``check_detected_format``: judging the real format found by the signature check."""
+
+    @pytest.mark.parametrize("fmt, allowed", [
+        ("jpeg", {"jpg"}), ("jpeg", {"jpeg"}), ("tiff", {"tif"}), ("png", {"png"}),
+    ])
+    def test_allowed_including_aliases(self, fmt, allowed):
+        """``jpeg``/``jpg`` and ``tiff``/``tif`` are treated as the same format."""
+        check_detected_format(fmt, allowed)
+
+    def test_not_allowed(self):
+        """A real format outside the allowlist is ``unsupported_type``."""
+        with pytest.raises(ImageError, match="actual format 'bmp'") as e:
+            check_detected_format("bmp", {"jpg", "png"})
+        assert e.value.code == "unsupported_type"
+
+    def test_undecodable_gets_advice(self, monkeypatch):
+        """A HEIC file with no decoder gets the install advice, whatever it was named."""
+        monkeypatch.setattr(sources, "optional_decoder_exts", lambda: set())
+        with pytest.raises(ImageError, match="optional decoder"):
+            check_detected_format("heic", BASE)
+
+
+class TestCheckSourcePolicy:
+    """``check_source_policy``: switching off local files."""
+
+    def test_files_blocked(self, tmp_path):
+        """Local paths are ``blocked`` when local files are switched off."""
+        with pytest.raises(ImageError, match="ALT_BLOCK_LOCAL_FILES") as e:
+            check_source_policy(resolve_source(str(tmp_path / "a.jpg")), block_local_files=True)
+        assert e.value.code == "blocked"
+
+    @pytest.mark.parametrize("raw", ["https://x.test/a.jpg", "data:image/png;base64,AAAA", b"\xff\xd8"])
+    def test_other_sources_unaffected(self, raw):
+        """URLs, ``data:`` URLs and raw bytes are still accepted."""
+        check_source_policy(resolve_source(raw), block_local_files=True)
+
+    def test_files_allowed_by_default(self, tmp_path):
+        """With the setting off, local files pass."""
+        check_source_policy(resolve_source(str(tmp_path / "a.jpg")), block_local_files=False)

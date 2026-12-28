@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -36,6 +37,14 @@ def make_image(fmt: str = "JPEG", size=(64, 48), mode: str = "RGB", color=(200, 
     return buf.getvalue()
 
 
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    """Run every test without the developer's own ``ALT_*``/``OLLAMA_*`` settings."""
+    for name in list(os.environ):
+        if name.startswith(("ALT_", "OLLAMA_")):
+            monkeypatch.delenv(name)
+
+
 @pytest.fixture
 def jpeg_bytes() -> bytes:
     """A small 64x48 red JPEG."""
@@ -51,9 +60,12 @@ class FakeServer:
     Use it as a context manager to start and stop the server thread.
 
     Attributes:
-        routes: Path -> ``(status, content_type, body)`` for GET requests.
+        routes: Path -> ``(status, content_type, body)``, or
+            ``(status, content_type, body, headers)``, for GET requests.
         ollama_replies: Queue of JSON bodies to return to POST requests.
         ollama_requests: Every POST body received, in order.
+        reject_think: Answer HTTP 400 to any request that sets ``think``, like
+            Ollama builds that don't support the option.
     """
 
     def __init__(self):
@@ -61,6 +73,7 @@ class FakeServer:
         self.routes: dict[str, tuple[int, str, bytes]] = {}
         self.ollama_replies: list[dict] = []
         self.ollama_requests: list[dict] = []
+        self.reject_think = False
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
@@ -84,11 +97,13 @@ class FakeServer:
 
             def do_GET(self):
                 """Serve a registered route, or 404."""
-                status, ctype, body = server_self.routes.get(
+                status, ctype, body, *extra = server_self.routes.get(
                     self.path, (404, "text/plain", b"not found")
                 )
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
+                for name, value in (extra[0] if extra else {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -98,6 +113,14 @@ class FakeServer:
                 length = int(self.headers.get("Content-Length", 0))
                 req = json.loads(self.rfile.read(length))
                 server_self.ollama_requests.append(req)
+                if server_self.reject_think and "think" in req:
+                    body = b'{"error":"invalid option: think"}'
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 reply = (server_self.ollama_replies.pop(0) if server_self.ollama_replies
                          else {"response": "", "done_reason": "stop"})
                 body = json.dumps(reply).encode()

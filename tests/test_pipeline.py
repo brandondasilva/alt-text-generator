@@ -6,7 +6,7 @@ import pytest
 
 from alt_text_generator import __version__
 from alt_text_generator.cli import main
-from alt_text_generator.config import ENV
+from alt_text_generator.imaging import optional_decoder_exts
 from conftest import make_image
 
 OUTPUT_KEYS = {
@@ -43,7 +43,8 @@ def test_output_shape_is_stable(server):
     assert set(out) == OUTPUT_KEYS
     assert set(out["effective_options"]) == {
         "max_chars", "context", "attempts", "max_edge", "num_ctx", "num_predict",
-        "timeout", "keep_alive", "host", "model", "dry_run",
+        "timeout", "fetch_timeout", "max_mb", "keep_alive", "host", "model",
+        "block_private_urls", "block_local_files", "dry_run",
     }
     assert set(out["attempts"][0]) == {
         "attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms",
@@ -109,7 +110,7 @@ def test_condense_until_it_fits(server):
     assert "images" not in second                      # condense is text-only
     assert long in second["prompt"]
     assert second["options"]["temperature"] == 0.15
-    assert second["options"]["num_ctx"] == max(2048, ENV["num_ctx"])
+    assert second["options"]["num_ctx"] == 8192
 
 
 def test_over_limit_is_returned_whole(server):
@@ -276,7 +277,7 @@ def test_file_failures(server, tmp_path, case, code):
 
 
 @pytest.mark.parametrize("source, source_type, reported", [
-    ("https://x.test/a.heic", "url", "https://x.test/a.heic"),
+    ("https://x.test/a.svg", "url", "https://x.test/a.svg"),
     ("{tmp}/clip.mp4", "file", "{tmp}/clip.mp4"),
     ("data:text/html,hi", "data", None),
 ])
@@ -297,9 +298,125 @@ def test_not_an_image_message_names_source(server, tmp_path):
 
 def test_raw_bytes_from_stdin(server, monkeypatch):
     """Image bytes piped to stdin are a ``bytes`` source with no ``source_url``."""
-    monkeypatch.setattr("alt_text_generator.pipeline.read_payload", lambda: make_image("GIF"))
+    monkeypatch.setattr("alt_text_generator.pipeline.read_payload", lambda cap: make_image("GIF"))
     out = main(["--dry-run"])
     assert out["success"] is True
     assert (out["source_type"], out["source_url"]) == ("bytes", None)
     assert out["image"]["source_format"] == "GIF"
     assert out["image"]["declared_ext"] is None
+
+
+# ------------------------------------------------------- settings and fixes -----
+
+def test_bad_environment_is_reported_not_raised(server, monkeypatch):
+    """A malformed environment variable becomes ``invalid_config`` in the result."""
+    monkeypatch.setenv("ALT_TIMEOUT", "soon")
+    out = run(server, "/photo.jpg")
+    assert (out["success"], out["error_code"]) == (False, "invalid_config")
+    assert "ALT_TIMEOUT" in out["error"]
+
+
+def test_environment_max_chars_applies(server, monkeypatch):
+    """``ALT_MAX_CHARS`` is honoured (it used to be ignored)."""
+    monkeypatch.setenv("ALT_MAX_CHARS", "60")
+    server.ollama_replies = [reply("Short.")]
+    out = run(server, "/photo.jpg")
+    assert out["max_chars"] == 60
+    assert "60 characters or fewer" in server.ollama_requests[0]["prompt"]
+
+
+def test_explicit_num_predict_honoured_with_max_chars(server):
+    """``--num-predict`` is used even when a character limit is set (it used to be overridden)."""
+    server.ollama_replies = [reply("Short.")]
+    out = run(server, "/photo.jpg", "--max-chars", "100", "--num-predict", "300")
+    assert server.ollama_requests[0]["options"]["num_predict"] == 300
+    assert out["effective_options"]["num_predict"] == 300
+
+
+def test_host_without_scheme(server):
+    """A host written as ``127.0.0.1:port`` (no ``http://``) works."""
+    server.ollama_replies = [reply("A red rectangle.")]
+    out = main([server.url("/photo.jpg"), "--host", server.base.removeprefix("http://")])
+    assert out["success"] is True
+    assert out["effective_options"]["host"] == server.base
+
+
+def test_think_option_dropped_for_older_ollama(server):
+    """If Ollama rejects ``think``, the call is retried once without it."""
+    server.reject_think = True
+    server.ollama_replies = [reply("A red rectangle.")]
+    out = run(server, "/photo.jpg")
+    assert out["success"] is True
+    first, second = server.ollama_requests
+    assert "think" in first and "think" not in second
+
+
+def test_max_mb_option(server):
+    """``--max-mb`` sets the size cap per request."""
+    server.routes["/big.jpg"] = (200, "image/jpeg", b"\xff\xd8\xff" + b"0" * 200_000)
+    out = run(server, "/big.jpg", "--max-mb", "0.1")
+    assert (out["error_code"], out["effective_options"]["max_mb"]) == ("too_large", 0.1)
+
+
+def test_detected_format_checked_against_allowlist(server, tmp_path, monkeypatch):
+    """A file named ``.jpg`` that is really a PNG is refused when PNG isn't allowed."""
+    monkeypatch.setenv("ALT_ALLOWED_EXT", "jpg")
+    path = tmp_path / "fake.jpg"
+    path.write_bytes(make_image("PNG"))
+    out = run_source(server, str(path), "--dry-run")
+    assert out["error_code"] == "unsupported_type"
+    assert out["error"] == "actual format 'png' is not in the allowed formats"
+    (tmp_path / "real.jpg").write_bytes(make_image("JPEG"))
+    assert run_source(server, str(tmp_path / "real.jpg"), "--dry-run")["success"] is True
+
+
+@pytest.mark.skipif("heic" not in optional_decoder_exts(), reason="pillow-heif not installed")
+def test_heic_file(server, tmp_path):
+    """With pillow-heif installed, an iPhone-style HEIC file works end to end."""
+    path = tmp_path / "IMG_0001.HEIC"
+    path.write_bytes(make_image("HEIF", (400, 300)))
+    server.ollama_replies = [reply("A red rectangle.")]
+    out = run_source(server, str(path))
+    assert out["success"] is True
+    assert out["image"]["source_format"] == "HEIF"
+
+
+# ------------------------------------------------------------- security -----
+
+def test_block_local_files(server, tmp_path):
+    """``--block-local-files`` refuses paths but still reports what was asked for."""
+    path = tmp_path / "a.jpg"
+    path.write_bytes(make_image("JPEG"))
+    out = run_source(server, str(path), "--block-local-files")
+    assert (out["error_code"], out["source_type"], out["source_url"]) == ("blocked", "file", str(path))
+
+
+def test_block_local_files_from_environment(server, tmp_path, monkeypatch):
+    """``ALT_BLOCK_LOCAL_FILES=1`` has the same effect, and a payload can't undo it."""
+    monkeypatch.setenv("ALT_BLOCK_LOCAL_FILES", "1")
+    path = tmp_path / "a.jpg"
+    path.write_bytes(make_image("JPEG"))
+    out = main([f'{{"path": "{path}", "block_local_files": false}}'])
+    assert out["error_code"] == "blocked"
+    assert out["effective_options"]["block_local_files"] is True
+
+
+def test_block_private_urls(server):
+    """``--block-private-urls`` refuses the (loopback) test server."""
+    out = run(server, "/photo.jpg", "--block-private-urls")
+    assert (out["success"], out["error_code"]) == (False, "blocked")
+    assert out["source_url"] == server.url("/photo.jpg")
+
+
+def test_block_private_urls_leaves_data_and_bytes_alone(server):
+    """Blocking only affects downloads: ``data:`` URLs still work."""
+    url = "data:image/png;base64," + base64.b64encode(make_image("PNG")).decode()
+    assert run_source(server, url, "--block-private-urls", "--dry-run")["success"] is True
+
+
+def test_payload_cannot_change_host_while_blocking(server, monkeypatch):
+    """With private URLs blocked, a payload's ``host`` is refused."""
+    monkeypatch.setenv("ALT_BLOCK_PRIVATE_URLS", "true")
+    out = main(['{"url": "https://x.test/a.jpg", "host": "http://169.254.169.254"}'])
+    assert out["error_code"] == "blocked"
+    assert "host" in out["error"]

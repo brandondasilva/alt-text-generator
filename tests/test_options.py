@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from alt_text_generator.cli import parse_args
-from alt_text_generator.config import ENV
+from alt_text_generator.config import DEFAULTS, load_env
 from alt_text_generator.errors import ImageError
 from alt_text_generator.options import STDIN_SLACK_BYTES, apply_options, parse_input, read_payload
 from conftest import make_image
@@ -57,25 +57,34 @@ class TestParseInput:
         assert parse_input('["https://x.test/a.jpg"]')[1] == {}
 
 
-def resolved(argv, opts):
-    """Parse ``argv`` (after a dummy URL), apply ``opts``, and return the namespace."""
+def resolved(argv, opts, environ=None):
+    """Parse ``argv`` (after a dummy URL), apply ``opts`` and ``environ``, and return the namespace."""
     args = parse_args(["https://x.test/a.jpg", *argv])
-    apply_options(args, opts)
+    apply_options(args, opts, load_env(environ or {}))
     return args
 
 
 class TestApplyOptions:
     """``apply_options``: precedence, type casting and clamping."""
 
-    def test_defaults_come_from_env(self):
-        """With no flags or payload, values fall back to ``ENV``."""
+    def test_built_in_defaults(self):
+        """With no flags, payload or environment, built-in defaults apply."""
         a = resolved([], {})
         assert a.max_chars == 0
         assert a.context == ""
-        assert a.attempts == ENV["attempts"]
-        assert a.model == ENV["model"]
-        assert a.host == ENV["host"]
-        assert a.dry_run is False
+        assert a.num_predict is None                  # derived later from max_chars
+        assert (a.attempts, a.model, a.host) == (DEFAULTS["attempts"], DEFAULTS["model"], DEFAULTS["host"])
+        assert (a.max_mb, a.max_bytes) == (25.0, 25 * 1024 * 1024)
+        assert (a.block_private_urls, a.block_local_files, a.dry_run) == (False, False, False)
+
+    def test_environment_fills_unset_options(self):
+        """Environment variables, including ``ALT_MAX_CHARS``, fill what flags and payload leave."""
+        a = resolved([], {}, {"ALT_MAX_CHARS": "125", "OLLAMA_MODEL": "llava", "ALT_MAX_MB": "2"})
+        assert (a.max_chars, a.model, a.max_bytes) == (125, "llava", 2 * 1024 * 1024)
+
+    def test_payload_beats_environment(self):
+        """A payload value overrides the environment."""
+        assert resolved([], {"max_chars": 80}, {"ALT_MAX_CHARS": "125"}).max_chars == 80
 
     def test_payload_fills_unset_flags(self):
         """Payload values are cast to the right type and fill unset options."""
@@ -91,9 +100,16 @@ class TestApplyOptions:
         assert a.context == "cli"
 
     def test_minimums_are_clamped(self):
-        """Values below an option's minimum are raised to that minimum."""
-        a = resolved([], {"attempts": 0, "max_edge": 10, "num_ctx": 1, "timeout": 1})
-        assert (a.attempts, a.max_edge, a.num_ctx, a.timeout) == (1, 64, 1024, 5)
+        """Payload values below an option's minimum are raised to that minimum."""
+        a = resolved([], {"attempts": 0, "max_edge": 10, "num_ctx": 1, "timeout": 1,
+                          "fetch_timeout": 0, "max_mb": 0})
+        assert (a.attempts, a.max_edge, a.num_ctx, a.timeout, a.fetch_timeout, a.max_mb) == (
+            1, 64, 1024, 5, 1, 0.1)
+
+    def test_cli_flags_are_clamped_too(self):
+        """CLI flags below the minimum are raised as well."""
+        a = resolved(["--max-chars", "-5", "--max-edge", "1", "--num-ctx", "2"], {})
+        assert (a.max_chars, a.max_edge, a.num_ctx) == (0, 64, 1024)
 
     def test_negative_num_predict_means_unlimited(self):
         """Any negative ``num_predict`` is normalised to ``-1``."""
@@ -112,17 +128,33 @@ class TestApplyOptions:
     def test_empty_and_none_payload_values_ignored(self):
         """Empty strings and ``None`` in the payload count as not set."""
         a = resolved([], {"model": "", "attempts": None})
-        assert a.model == ENV["model"]
-        assert a.attempts == ENV["attempts"]
+        assert a.model == DEFAULTS["model"]
+        assert a.attempts == DEFAULTS["attempts"]
 
     def test_payload_dry_run(self):
         """Only a literal ``true`` in the payload turns on dry run."""
         assert resolved([], {"dry_run": True}).dry_run is True
         assert resolved([], {"dry_run": "yes"}).dry_run is False
 
-    def test_host_trailing_slash_stripped(self):
-        """A trailing slash on the host is removed."""
+    def test_host_normalised(self):
+        """Hosts from any layer are normalised (scheme added, trailing slash removed)."""
         assert resolved([], {"host": "http://h:1/"}).host == "http://h:1"
+        assert resolved(["--host", "0.0.0.0:11434"], {}).host == "http://localhost:11434"
+        assert resolved([], {}, {"OLLAMA_HOST": "gpu-box"}).host == "http://gpu-box:11434"
+
+    def test_security_settings_ignore_payload(self):
+        """A payload can't switch the security settings on or off."""
+        a = resolved([], {"block_private_urls": False, "block_local_files": False},
+                     {"ALT_BLOCK_PRIVATE_URLS": "1", "ALT_BLOCK_LOCAL_FILES": "yes"})
+        assert (a.block_private_urls, a.block_local_files) == (True, True)
+        assert resolved(["--block-local-files"], {}).block_local_files is True
+
+    def test_payload_host_refused_while_blocking(self):
+        """With private URLs blocked, a payload may not redirect model requests elsewhere."""
+        with pytest.raises(ImageError, match="may not set 'host'") as e:
+            resolved(["--block-private-urls"], {"host": "http://10.0.0.5:11434"})
+        assert e.value.code == "blocked"
+        assert resolved(["--block-private-urls", "--host", "h:1"], {}).host == "http://h:1"
 
 
 class FakeStdin:
@@ -144,28 +176,27 @@ class TestReadPayload:
     def test_text(self, monkeypatch):
         """UTF-8 text is decoded and stripped (a leading BOM included)."""
         monkeypatch.setattr(sys, "stdin", FakeStdin(b"\xef\xbb\xbf https://x.test/a.jpg\n"))
-        assert read_payload() == "https://x.test/a.jpg"
+        assert read_payload(10**6) == "https://x.test/a.jpg"
 
     @pytest.mark.parametrize("fmt", ["JPEG", "PNG", "GIF", "BMP", "TIFF", "WEBP"])
     def test_image_bytes(self, monkeypatch, fmt):
         """Every supported image format is returned as raw bytes, never decoded as text."""
         data = make_image(fmt)
         monkeypatch.setattr(sys, "stdin", FakeStdin(data))
-        assert read_payload() == data
+        assert read_payload(10**6) == data
 
     def test_terminal_and_empty(self, monkeypatch):
         """An interactive terminal, empty input and blank text all give ``None``."""
         monkeypatch.setattr(sys, "stdin", FakeStdin(b"x", tty=True))
-        assert read_payload() is None
+        assert read_payload(10**6) is None
         monkeypatch.setattr(sys, "stdin", FakeStdin(b""))
-        assert read_payload() is None
+        assert read_payload(10**6) is None
         monkeypatch.setattr(sys, "stdin", FakeStdin(b"  \n"))
-        assert read_payload() is None
+        assert read_payload(10**6) is None
 
     def test_too_large(self, monkeypatch):
         """Stdin beyond twice the image cap plus slack is ``too_large``."""
-        monkeypatch.setitem(ENV, "max_bytes", 10)
         monkeypatch.setattr(sys, "stdin", FakeStdin(b"a" * (20 + STDIN_SLACK_BYTES + 1)))
         with pytest.raises(ImageError) as e:
-            read_payload()
+            read_payload(10)
         assert e.value.code == "too_large"
