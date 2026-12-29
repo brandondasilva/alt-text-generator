@@ -1,4 +1,4 @@
-"""Command-line entry point: `alt-text`, `python -m alt_text_generator`, or the root script.
+"""Command-line entry point: `alt-text` or `python -m alt_text_generator`.
 
 Input : one image source, or one compact JSON object, via argv or stdin.
         A source is an http(s) URL, a local file path, a file:// URL, or a
@@ -8,8 +8,8 @@ Input : one image source, or one compact JSON object, via argv or stdin.
 Output: one JSON object on stdout, always, including on failure.
 Exit  : 0 on success, 1 on failure (branch on `success` either way). Pass
         --exit-zero or set ALT_EXIT_ZERO=1 to always exit 0, for runners that
-        treat a non-zero status as a crash. The legacy root script always
-        exits 0. Invalid command-line flags exit 2 with a usage message.
+        treat a non-zero status as a crash. Invalid command-line flags exit 2
+        with a usage message.
 
 Usage:
     alt-text "https://example.com/photo.jpg"
@@ -176,8 +176,9 @@ def run(argv=None, *, exit_zero: bool = False) -> int:
     Args:
         argv: Argument list without the program name. Defaults to
             ``sys.argv[1:]``.
-        exit_zero: Always return ``0``, as the legacy root script does. The
-            ``--exit-zero`` flag and ``ALT_EXIT_ZERO`` have the same effect.
+        exit_zero: Always return ``0``, for wrappers that want that behaviour
+            without passing a flag. The ``--exit-zero`` flag and
+            ``ALT_EXIT_ZERO`` have the same effect.
 
     Returns:
         The process exit status: ``0`` on success, ``1`` on failure.

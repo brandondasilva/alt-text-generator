@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "alt-text-generator"
 dynamic = ["version"]
 description = "Generate complete, length-aware alt text for images using a vision model."
+readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -32,6 +33,12 @@ dependencies = ["Pillow>=10.0"]
 heif = ["pillow-heif>=0.18"]  # HEIC/HEIF (iPhone photos)
 dev = ["pytest>=8", "ruff>=0.6"]
 
+[project.urls]
+Homepage = "https://github.com/brandondasilva/alt-text-generator"
+Repository = "https://github.com/brandondasilva/alt-text-generator"
+Issues = "https://github.com/brandondasilva/alt-text-generator/issues"
+Changelog = "https://github.com/brandondasilva/alt-text-generator/blob/main/CHANGELOG.md"
+
 [project.scripts]
 alt-text = "alt_text_generator.cli:run"
 
@@ -42,7 +49,7 @@ path = "src/alt_text_generator/_version.py"
 packages = ["src/alt_text_generator"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "LICENSE", "pyproject.toml"]
+include = ["src", "tests", "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

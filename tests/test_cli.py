@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -11,14 +12,23 @@ import pytest
 from conftest import ENV_PREFIXES, make_image
 
 ROOT = Path(__file__).resolve().parent.parent
-# Run from tests/, not the repo root: there, `python -m alt_text_generator` would
-# find the legacy root script before the package and silently test that instead.
+# Run from tests/, so nothing left in the repo root can shadow the package.
 WORKDIR = ROOT / "tests"
 
+# The `alt-text` command installed next to this interpreter, e.g. by `pip install -e .`.
+CONSOLE_SCRIPT = shutil.which("alt-text", path=str(Path(sys.executable).parent))
+
 ENTRY_POINTS = {
-    "root_script": [sys.executable, str(ROOT / "alt_text_generator.py")],
+    "console_script": [CONSOLE_SCRIPT or "alt-text"],
     "module": [sys.executable, "-m", "alt_text_generator"],
 }
+needs_console_script = pytest.mark.skipif(CONSOLE_SCRIPT is None, reason="package not installed")
+
+
+def entry_points():
+    """``ENTRY_POINTS`` names as pytest params, skipping the console script if it isn't installed."""
+    return [pytest.param(name, marks=needs_console_script) if name == "console_script" else name
+            for name in ENTRY_POINTS]
 
 
 def clean_env():
@@ -47,7 +57,7 @@ def invoke(cmd, *args, stdin=None, cwd=None):
     return proc
 
 
-@pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.parametrize("entry", entry_points())
 def test_argv_url(server, entry):
     """A URL argument prints the JSON result with no trailing newline."""
     server.ollama_replies = [{"response": "A red rectangle.", "done_reason": "stop"}]
@@ -59,7 +69,7 @@ def test_argv_url(server, entry):
     assert out["alt_text"] == "A red rectangle."
 
 
-@pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.parametrize("entry", entry_points())
 def test_stdin_payload(server, entry):
     """A JSON payload piped to stdin is read and applied."""
     payload = json.dumps({"url": server.url("/photo.jpg"), "dry_run": True})
@@ -70,11 +80,7 @@ def test_stdin_payload(server, entry):
 
 
 def test_failure_exits_one_with_json(server):
-    """Failures exit 1, still printing the JSON result and a log line on stderr.
-
-    This also proves ``python -m alt_text_generator`` runs the package and not the
-    legacy root script, which always exits 0.
-    """
+    """Failures exit 1, still printing the JSON result and a log line on stderr."""
     proc = invoke(ENTRY_POINTS["module"], server.url("/missing.jpg"))
     assert proc.returncode == 1
     assert json.loads(proc.stdout)["error_code"] == "download_failed"
@@ -88,13 +94,6 @@ def test_exit_zero_flag_and_env(server):
     proc = subprocess.run([*ENTRY_POINTS["module"], server.url("/missing.jpg")],
                           capture_output=True, text=True, env=env, cwd=WORKDIR, timeout=60)
     assert proc.returncode == 0
-
-
-def test_root_script_always_exits_zero(server):
-    """The legacy script keeps exiting 0 on failure, as Node-RED flows expect."""
-    proc = invoke(ENTRY_POINTS["root_script"], server.url("/missing.jpg"))
-    assert proc.returncode == 0
-    assert json.loads(proc.stdout)["success"] is False
 
 
 def test_bad_environment_still_prints_json():
@@ -122,7 +121,7 @@ def test_version_flag():
     assert __version__ in proc.stdout
 
 
-@pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.parametrize("entry", entry_points())
 def test_stdin_image_bytes(entry):
     """``alt-text < photo.jpg`` reads the image straight from stdin."""
     proc = subprocess.run(
@@ -143,16 +142,17 @@ def test_stdin_non_image_bytes():
     assert json.loads(proc.stdout)["error_code"] == "not_an_image"
 
 
-def test_root_script_from_another_directory(tmp_path):
-    """Run by absolute path from elsewhere (as Node-RED does), the script finds ./src itself.
+@needs_console_script
+def test_console_script_from_another_directory(tmp_path):
+    """The installed command works from any directory (as Node-RED runs it), with no PYTHONPATH.
 
     A relative file path is resolved against that working directory.
     """
     path = tmp_path / "a.png"
     path.write_bytes(make_image("PNG"))
     env = clean_env()
-    env.pop("PYTHONPATH")                              # must find ./src by itself
-    proc = subprocess.run([*ENTRY_POINTS["root_script"], "a.png", "--dry-run"],
+    env.pop("PYTHONPATH")                              # the installed package must be found by itself
+    proc = subprocess.run([*ENTRY_POINTS["console_script"], "a.png", "--dry-run", "--exit-zero"],
                           capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60)
     out = json.loads(proc.stdout)
     assert (out["success"], out["source_type"], out["source_url"]) == (True, "file", str(path))
