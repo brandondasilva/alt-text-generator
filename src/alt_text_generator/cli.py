@@ -14,6 +14,7 @@ Exit  : 0 on success, 1 on failure (branch on `success` either way). Pass
 Usage:
     alt-text "https://example.com/photo.jpg"
     alt-text "https://example.com/photo.jpg" --max-chars 125
+    alt-text "https://example.com/photo.jpg" --target both
     alt-text ~/Pictures/photo.jpg
     alt-text "file:///home/me/Pictures/photo.jpg"
     alt-text "data:image/png;base64,iVBORw0KGgo..."
@@ -46,6 +47,7 @@ from ._version import __version__
 from .config import DEFAULTS, load_env
 from .errors import ImageError
 from .pipeline import run as run_pipeline
+from .prompts import TARGET_CHOICES
 from .providers import OllamaProvider, available_providers
 
 
@@ -83,6 +85,10 @@ def parse_args(argv):
                    help="same as the positional source (alternative form)")
 
     text = p.add_argument_group("description")
+    text.add_argument("--target", type=str.lower, choices=TARGET_CHOICES, default=None,
+                      help=f"where the alt text will be published: web (concise), social (fuller, "
+                           f"transcribes text), or both for one of each (env ALT_TARGET, "
+                           f"default {d['target']})"),
     text.add_argument("--max-chars", type=int, default=None,
                       help="0 = no limit; >0 = the model must produce text that fits, never cut "
                            "afterwards (env ALT_MAX_CHARS, default 0)")

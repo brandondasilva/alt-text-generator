@@ -12,6 +12,7 @@ Environment (all optional):
     OLLAMA_KEEP_ALIVE       30m   (ollama only)
     ALT_NUM_CTX             8192
     ALT_NUM_PREDICT         unset (no limit, or a cap derived from ALT_MAX_CHARS)
+    ALT_TARGET              web   (web, social, or both for one description of each)
     ALT_MAX_CHARS           0     (0 = no limit)
     ALT_ATTEMPTS            3     (1 generate + up to 2 condense passes)
     ALT_TIMEOUT             300   (seconds, per model call)
@@ -55,6 +56,7 @@ from collections.abc import Mapping
 
 from .errors import ImageError
 from .imaging import optional_decoder_exts
+from .prompts import DEFAULT_TARGET, TARGET_CHOICES
 
 DEFAULTS = {
     "provider": "ollama",
@@ -64,6 +66,7 @@ DEFAULTS = {
     "keep_alive": "30m",
     "num_ctx": 8192,
     "num_predict": None,
+    "target": DEFAULT_TARGET,
     "max_chars": 0,
     "attempts": 3,
     "timeout": 300.0,
@@ -85,6 +88,7 @@ ENV_VARS = {
     "keep_alive": "OLLAMA_KEEP_ALIVE",
     "num_ctx": "ALT_NUM_CTX",
     "num_predict": "ALT_NUM_PREDICT",
+    "target": "ALT_TARGET",
     "max_chars": "ALT_MAX_CHARS",
     "attempts": "ALT_ATTEMPTS",
     "timeout": "ALT_TIMEOUT",
@@ -157,8 +161,15 @@ def load_env(environ: Mapping[str, str] | None = None) -> dict:
     if host is not None:
         normalize_host(host, source=ENV_VARS["host"])          # report a bad value early
 
+    target = (raw("target") or DEFAULTS["target"]).lower()
+    if target not in TARGET_CHOICES:
+        raise ImageError(
+            "invalid_config", f"ALT_TARGET must be one of {', '.join(TARGET_CHOICES)}, got {target!r}"
+        )
+
     settings = {
         "provider": (raw("provider") or DEFAULTS["provider"]).lower(),
+        "target": target,
         "host": host,
         "model": raw("model"),
         "api_key": raw("api_key"),

@@ -1,10 +1,15 @@
 """Prompt templates, length budgeting and output cleanup.
 
 Attributes:
+    TARGETS: Where the alt text will be published, mapped to its ``Target``
+        preset: ``"web"`` (the default) or ``"social"``.
+    TARGET_CHOICES: Every accepted ``target`` value: each preset, plus ``"both"``.
+    DEFAULT_TARGET: The target used when none is set.
     PROMPT_TEMPLATE: The main describe-this-image prompt. Placeholders:
+        ``{intro}`` and ``{focus_rules}`` (from the target's preset),
         ``{length_rule}`` (from ``_length_rule``), ``{charset_rule}`` (from
         ``_charset_rule``) and ``{extra}`` (an optional context-hint line, or
-        empty).
+        empty). Use ``build_prompt`` to fill it in.
     CONDENSE_TEMPLATE: Text-only prompt that rewrites an over-long draft.
         Placeholders: ``{max_chars}``, ``{charset_rule}`` and ``{draft}``.
     ASCII_RULE: The prompt line asking for plain ASCII output.
@@ -26,18 +31,67 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import dataclass
 
-PROMPT_TEMPLATE = """You are writing alt text for an image that will be published on a website and social media.
+
+@dataclass(frozen=True)
+class Target:
+    """A prompt preset for one place alt text gets published.
+
+    Attributes:
+        name: The target's name, e.g. ``"web"``.
+        intro: The prompt's opening: who reads the alt text, and why.
+        focus_rules: Bullet lines on what to emphasise for this audience.
+        open_length: The length rule used when there is no character limit.
+    """
+
+    name: str
+    intro: str
+    focus_rules: str
+    open_length: str
+
+
+TARGETS = {
+    "web": Target(
+        name="web",
+        intro=("You are writing alt text for an image on a web page. Screen reader users hear it in "
+               "place of the image, so it must convey what the image shows as briefly as clarity allows."),
+        focus_rules=(
+            "- Lead with the most important content. Leave out decorative detail that adds nothing.\n"
+            "- Include any text in the image that matters to understanding it, such as a sign, a chart "
+            "title, or a label.\n"
+            "- Be specific and concrete. Do not be poetic or interpretive."
+        ),
+        open_length="- Write one or two concise, complete sentences. Never trail off.",
+    ),
+    "social": Target(
+        name="social",
+        intro=("You are writing alt text for an image posted on social media. People who use screen "
+               "readers, or who cannot load the image, rely on it to get what everyone else gets from "
+               "the post."),
+        focus_rules=(
+            "- Describe the image more fully than you would for a web page: the subject, what is happening, "
+            "the setting, and visible expressions, mood or humour.\n"
+            "- Transcribe any legible text in full, such as the words in a meme, a screenshot or a sign.\n"
+            "- Use a natural, conversational tone, but stay factual. Do not guess at anything you cannot see."
+        ),
+        open_length="- Write two to four complete sentences. Finish every sentence you start.",
+    ),
+}
+TARGET_CHOICES = (*TARGETS, "both")
+DEFAULT_TARGET = "web"
+
+PROMPT_TEMPLATE = """{intro}
 
 Describe this image in plain, descriptive language following these rules:
 - State what is actually visible: main subject, what it is doing, the setting, and notable details (colours, objects, text that is legible).
 - If it is not a photograph (for example a screenshot, chart, diagram, illustration, or meme), say what kind of image it is and convey its key content.
-- Be specific and concrete. Do not be poetic or interpretive.
+{focus_rules}
 {length_rule}
 - Never begin with "Image of", "Photo of", "Picture of", "A photograph showing" or similar framing.
 - Never use emoji or emoticons, even if the image contains them; describe them in words if they matter.
 {charset_rule}
-- No hashtags, quotation marks, markdown, or trailing commentary.
+- No hashtags, markdown, or trailing commentary, and do not wrap the description in quotation marks.
 - Do not invent names, locations, brands, or identities you cannot actually see.
 {extra}
 Return only the description, nothing else."""
@@ -164,22 +218,54 @@ def clean_text(text: str, *, allow_unicode: bool = False) -> str:
     return text
 
 
-def _length_rule(max_chars: int) -> str:
+def targets_for(target: str) -> list[str]:
+    """Expand a ``target`` setting into the presets to generate, in output order.
+
+    Args:
+        target: ``"web"``, ``"social"`` or ``"both"``.
+
+    Returns:
+        The preset names: one, or ``["web", "social"]`` for ``"both"``.
+    """
+    return list(TARGETS) if target == "both" else [target]
+
+
+def build_prompt(target: str, *, max_chars: int, allow_unicode: bool, context: str = "") -> str:
+    """Fill in ``PROMPT_TEMPLATE`` for one target.
+
+    Args:
+        target: A key of ``TARGETS``.
+        max_chars: Character budget, or ``0`` for no limit.
+        allow_unicode: Whether non-ASCII characters are allowed in the output.
+        context: An optional hint about the image, e.g. ``"concert photography"``.
+
+    Returns:
+        The complete prompt.
+    """
+    preset = TARGETS[target]
+    hint = f"- Context hint: {context.strip()}.\n" if context.strip() else ""
+    return PROMPT_TEMPLATE.format(
+        intro=preset.intro, focus_rules=preset.focus_rules,
+        length_rule=_length_rule(max_chars, target), charset_rule=_charset_rule(allow_unicode), extra=hint,
+    )
+
+
+def _length_rule(max_chars: int, target: str = DEFAULT_TARGET) -> str:
     """Build the length instruction line for ``PROMPT_TEMPLATE``.
 
     Args:
         max_chars: Character budget, or ``0`` for no limit.
+        target: A key of ``TARGETS``, whose ``open_length`` is used with no limit.
 
     Returns:
-        A bullet line asking for text within ``max_chars`` characters, or for two
-        or three complete sentences when there is no limit.
+        A bullet line asking for text within ``max_chars`` characters, or the
+        target's own length rule when there is no limit.
     """
     if max_chars > 0:
         return (f"- The complete description MUST be {max_chars} characters or fewer, "
                 "counting spaces and punctuation. Write one or two complete sentences that fit "
                 "inside that budget. Never exceed it and never trail off.")
-    return ("- Write two or three complete sentences. "
-            "Finish every sentence you start; never trail off.")
+    return TARGETS[target].open_length
 
 
 def _limit_tokens(max_chars: int) -> int:

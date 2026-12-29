@@ -40,6 +40,7 @@ class Settings:
         model: Model name. Required for providers without a default model.
         host: The provider's base URL.
         api_key: API key, sent as a bearer token. Hidden from ``repr``.
+        target: ``"web"`` (default), ``"social"``, or ``"both"`` for one of each.
         max_chars: Character budget; ``0`` means no limit.
         context: A hint about the image, e.g. ``"concert photography"``.
         allow_unicode: Keep accents, other scripts and typographic punctuation
@@ -61,6 +62,7 @@ class Settings:
     model: str | None = None
     host: str | None = None
     api_key: str | None = dataclasses.field(default=None, repr=False)
+    target: str | None = None
     max_chars: int | None = None
     context: str | None = None
     allow_unicode: bool | None = None
@@ -110,6 +112,7 @@ class AltTextResult(TypedDict):
     source_type: str | None
     model: str | None
     version: str
+    variants: dict
     image: dict
     metrics: dict
     attempts: list

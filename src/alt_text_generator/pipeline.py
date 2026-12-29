@@ -20,14 +20,7 @@ from .config import load_env, mb_to_bytes
 from .errors import ImageError, log
 from .imaging import prepare_image, sniff_image
 from .options import apply_options, parse_input, read_payload
-from .prompts import (
-    CONDENSE_TEMPLATE,
-    PROMPT_TEMPLATE,
-    _charset_rule,
-    _length_rule,
-    _limit_tokens,
-    clean_text,
-)
+from .prompts import CONDENSE_TEMPLATE, _charset_rule, _limit_tokens, build_prompt, clean_text, targets_for
 from .providers import ModelReply, ModelRequest, Provider, get_provider
 from .sources import (
     check_detected_format,
@@ -120,15 +113,13 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
     file, ``file://`` URL, ``data:`` URL, or raw bytes), the security policy and
     declared type are checked, the bytes are loaded, their signature is checked
     against the allowed image formats, the image is resized, and the provider
-    generates the description.
+    describes it once per target (see ``_describe``): ``web`` by default,
+    ``social``, or both, each with its own prompt preset.
 
-    When ``max_chars`` is set and the first description overshoots, it is fed
-    back for text-only condense passes, up to ``attempts`` model calls in total.
-    With no limit, a reply cut off by the context window is retried with the
-    window doubled (providers that can't set the window simply retry). The
-    final text is never truncated, and is plain ASCII unless ``allow_unicode``
-    is set. Unless ``num_predict`` is set explicitly, generation is unlimited,
-    or capped by a token budget derived from ``max_chars`` when one is set.
+    The final text is never truncated, and is plain ASCII unless
+    ``allow_unicode`` is set. Unless ``num_predict`` is set explicitly,
+    generation is unlimited, or capped by a token budget derived from
+    ``max_chars`` when one is set.
 
     Args:
         args: The namespace ``prepare`` resolves.
@@ -138,12 +129,17 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
 
     Returns:
         The result dict that the CLI prints as JSON. Key fields: ``success``,
-        ``alt_text``, ``char_count``, ``over_limit``, ``complete``, ``warning``,
+        ``alt_text``, ``char_count``, ``over_limit`` and ``complete`` (all for
+        the first target: ``web`` when it is included), ``warning`` (from every
+        target, each prefixed with its name when there are two),
         ``error``, ``error_code``, ``source_url`` (final URL or absolute file
         path; ``None`` for ``data:`` URLs and raw bytes), ``source_type``
         (``"url"``, ``"file"``, ``"data"`` or ``"bytes"``; ``None`` if the input
-        couldn't be resolved), ``model``, ``image`` (resize details), ``metrics``
-        (the last model call's token counts and timings), ``attempts`` (one entry per model call),
+        couldn't be resolved), ``model``, ``variants`` (target name ->
+        that target's ``alt_text``, ``char_count``, ``over_limit``,
+        ``complete`` and ``warning``), ``image`` (resize details), ``metrics``
+        (the last model call's token counts and timings), ``attempts`` (one
+        entry per model call, naming its ``target``),
         ``effective_options`` and ``timings_ms`` (``download`` for web URLs or
         ``read`` for other sources, then ``resize``, ``model`` and ``total``).
 
@@ -164,6 +160,7 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
         "source_type": None,
         "model": None,
         "version": __version__,
+        "variants": {},
         "image": {},
         "metrics": {},
         "attempts": [],
@@ -186,6 +183,7 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
         output["model"] = args.model
         output["max_chars"] = args.max_chars or None
         output["effective_options"] = {
+            "target": args.target,
             "max_chars": args.max_chars or None,
             "context": args.context or None,
             "attempts": args.attempts,
@@ -244,83 +242,22 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
             output["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000)
             return output
 
-        # 5. generate, then condense if the model overshoots the requested budget
-        hint = f"- Context hint: {args.context.strip()}.\n" if args.context.strip() else ""
-        charset_rule = _charset_rule(args.allow_unicode)
-        prompt = PROMPT_TEMPLATE.format(
-            length_rule=_length_rule(args.max_chars), charset_rule=charset_rule, extra=hint
-        )
+        # 5. generate each requested target, condensing any that overshoot the budget
         image_b64 = base64.b64encode(prepared).decode("ascii")
-        num_ctx = args.num_ctx
-
-        text, metrics = "", {}
         model_started = time.perf_counter()
+        try:
+            for target in targets_for(args.target):
+                output["variants"][target] = _describe(provider, target, args, image_b64, num_predict, output)
+        finally:
+            output["timings_ms"]["model"] = round((time.perf_counter() - model_started) * 1000)
 
-        for attempt in range(1, args.attempts + 1):
-            fresh = attempt == 1
-            if fresh:
-                request = ModelRequest(prompt, image_b64, num_predict, 0.2, num_ctx)
-            elif args.max_chars:
-                # text-only rewrite of our own draft - no image, no vision prefill cost
-                condense = CONDENSE_TEMPLATE.format(
-                    max_chars=args.max_chars, charset_rule=charset_rule, draft=text
-                )
-                request = ModelRequest(condense, None, num_predict, 0.15, max(2048, num_ctx))
-            else:
-                # no limit set: the only stop can be the context window, so widen it
-                num_ctx *= 2
-                request = ModelRequest(prompt, image_b64, num_predict, 0.2, num_ctx)
-
-            reply = provider.generate(request)
-            metrics = _metrics(reply, request)
-            candidate = clean_text(reply.text, allow_unicode=args.allow_unicode)
-            fits = not args.max_chars or len(candidate) <= args.max_chars
-            finished = metrics.get("done_reason") != "length"
-            metrics.update({
-                "attempt": attempt,
-                "chars": len(candidate),
-                "fit": fits,
-                "kind": "generate" if fresh else "condense",
-            })
-            output["attempts"].append({
-                k: metrics.get(k) for k in
-                ("attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms")
-            })
-
-            if candidate:
-                text = candidate
-            if text and fits and finished:
-                break
-
-            if (time.perf_counter() - model_started) > args.timeout * 1.5:
-                log("stopping retries - time budget spent")
-                break
-
-        output["timings_ms"]["model"] = round((time.perf_counter() - model_started) * 1000)
-        output["metrics"] = metrics
-
-        # 6. return the text exactly as produced - no cap, no cut, no ellipsis
-        if not text:
-            raise ImageError("empty_response", "model returned no usable description")
-
-        output["alt_text"] = text
-        output["char_count"] = len(text)
-        output["complete"] = metrics.get("done_reason") != "length"
-
-        if args.max_chars and len(text) > args.max_chars:
-            output["over_limit"] = True
-            output["warning"] = (
-                f"model did not fit the {args.max_chars}-char budget after "
-                f"{len(output['attempts'])} attempt(s); returned the full {len(text)} chars "
-                "untruncated - raise --attempts or loosen --max-chars"
-            )
-            log(output["warning"])
-        elif not output["complete"]:
-            output["warning"] = (
-                f"generation ended at the context or token limit (num_ctx={metrics.get('num_ctx')}); "
-                "text is complete as returned but may be shorter than intended"
-            )
-            log(output["warning"])
+        # 6. the first target's text is the headline result; warnings from all are kept
+        primary = next(iter(output["variants"].values()))
+        for key in ("alt_text", "char_count", "over_limit", "complete"):
+            output[key] = primary[key]
+        warnings = [f"{t}: {v['warning']}" if len(output["variants"]) > 1 else v["warning"]
+                    for t, v in output["variants"].items() if v["warning"]]
+        output["warning"] = "; ".join(warnings) or None
 
         output["success"] = True
 
@@ -335,6 +272,107 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
 
     output["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000)
     return output
+
+
+def _describe(provider: Provider, target: str, args, image_b64: str, num_predict: int,
+              output: dict) -> dict:
+    """Generate the description for one target, condensing it until it fits.
+
+    When ``max_chars`` is set and a description overshoots, it is fed back for
+    text-only condense passes, up to ``args.attempts`` model calls for this
+    target. With no limit, a reply cut off by the context window is retried with
+    the window doubled (providers that can't set the window simply retry). The
+    text is never truncated.
+
+    Args:
+        provider: The provider to call.
+        target: A key of ``prompts.TARGETS``.
+        args: The resolved namespace.
+        image_b64: The prepared image, base64-encoded.
+        num_predict: The token cap for each call; ``-1`` means none.
+        output: The result being built. Each call appends an entry to its
+            ``attempts`` and replaces its ``metrics``.
+
+    Returns:
+        The variant: ``alt_text``, ``char_count``, ``over_limit``, ``complete``
+        and ``warning``.
+
+    Raises:
+        ImageError: ``empty_response`` if no call produced usable text, or
+            whatever the provider raises.
+    """
+    prompt = build_prompt(target, max_chars=args.max_chars, allow_unicode=args.allow_unicode,
+                          context=args.context)
+    charset_rule = _charset_rule(args.allow_unicode)
+    num_ctx = args.num_ctx
+    text, metrics = "", {}
+    started = time.perf_counter()
+
+    for attempt in range(1, args.attempts + 1):
+        fresh = attempt == 1
+        if fresh:
+            request = ModelRequest(prompt, image_b64, num_predict, 0.2, num_ctx)
+        elif args.max_chars:
+            # text-only rewrite of our own draft - no image, no vision prefill cost
+            condense = CONDENSE_TEMPLATE.format(
+                max_chars=args.max_chars, charset_rule=charset_rule, draft=text
+            )
+            request = ModelRequest(condense, None, num_predict, 0.15, max(2048, num_ctx))
+        else:
+            # no limit set: the only stop can be the context window, so widen it
+            num_ctx *= 2
+            request = ModelRequest(prompt, image_b64, num_predict, 0.2, num_ctx)
+
+        reply = provider.generate(request)
+        metrics = _metrics(reply, request)
+        candidate = clean_text(reply.text, allow_unicode=args.allow_unicode)
+        fits = not args.max_chars or len(candidate) <= args.max_chars
+        finished = metrics["done_reason"] != "length"
+        metrics.update({
+            "attempt": attempt,
+            "chars": len(candidate),
+            "fit": fits,
+            "kind": "generate" if fresh else "condense",
+        })
+        output["metrics"] = metrics
+        output["attempts"].append({"target": target, **{
+            k: metrics.get(k) for k in
+            ("attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms")
+        }})
+
+        if candidate:
+            text = candidate
+        if text and fits and finished:
+            break
+        if (time.perf_counter() - started) > args.timeout * 1.5:
+            log("stopping retries - time budget spent")
+            break
+
+    # the text exactly as produced - no cap, no cut, no ellipsis
+    if not text:
+        raise ImageError("empty_response", f"model returned no usable {target} description")
+
+    variant = {
+        "alt_text": text,
+        "char_count": len(text),
+        "over_limit": bool(args.max_chars) and len(text) > args.max_chars,
+        "complete": metrics["done_reason"] != "length",
+        "warning": None,
+    }
+    if variant["over_limit"]:
+        used = sum(1 for a in output["attempts"] if a["target"] == target)
+        variant["warning"] = (
+            f"model did not fit the {args.max_chars}-char budget after {used} attempt(s); "
+            f"returned the full {len(text)} chars untruncated - raise --attempts or loosen --max-chars"
+        )
+    elif not variant["complete"]:
+        variant["warning"] = (
+            f"generation ended at the context or token limit (num_ctx={metrics['num_ctx']}); "
+            "text is complete as returned but may be shorter than intended"
+        )
+    if variant["warning"]:
+        log(f"{target}: {variant['warning']}")
+    return variant
 
 
 def _metrics(reply: ModelReply, request: ModelRequest) -> dict:

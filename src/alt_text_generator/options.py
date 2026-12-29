@@ -27,6 +27,7 @@ import sys
 
 from .config import ENV_VARS, env_value, mb_to_bytes, normalize_host
 from .errors import ImageError
+from .prompts import TARGET_CHOICES
 from .providers import get_provider
 
 PAYLOAD_SOURCE_KEYS = ("url", "image_url", "path", "file", "thumbnail", "value", "payload")
@@ -166,9 +167,31 @@ def provider_name(value) -> str:
     return value.strip().lower()
 
 
+def target_name(value) -> str:
+    """Read a target: ``"web"``, ``"social"`` or ``"both"``, in any case.
+
+    Args:
+        value: The payload or settings value.
+
+    Returns:
+        The lowercased target.
+
+    Raises:
+        ValueError: If the value isn't one of ``prompts.TARGET_CHOICES``.
+    """
+    name = value.strip().lower() if isinstance(value, str) else None
+    if name not in TARGET_CHOICES:
+        raise ValueError(value)
+    return name
+
+
+target_name.expected = "one of " + ", ".join(TARGET_CHOICES)   # for the "must be ..." message
+
+
 # key -> (argparse attribute, caster, minimum). minimum=None means no clamping.
 OPTION_SPEC = {
     "provider":      ("provider",      provider_name, None),
+    "target":        ("target",        target_name,   None),
     "max_chars":     ("max_chars",     int,   0),
     "attempts":      ("attempts",      int,   1),
     "max_edge":      ("max_edge",      int,   64),
@@ -241,9 +264,8 @@ def apply_options(args, opts: dict, env: dict) -> None:
         try:
             converted = caster(value)
         except (TypeError, ValueError):
-            raise ImageError(
-                "invalid_url", f"{key} must be a {caster.__name__}, got {value!r}"
-            ) from None
+            expected = getattr(caster, "expected", f"a {caster.__name__}")
+            raise ImageError("invalid_url", f"{key} must be {expected}, got {value!r}") from None
         setattr(args, attr, converted)
         from_payload.add(key)
 
