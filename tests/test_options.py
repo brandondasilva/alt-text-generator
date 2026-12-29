@@ -76,11 +76,13 @@ class TestApplyOptions:
         assert (a.attempts, a.model, a.host) == (DEFAULTS["attempts"], DEFAULTS["model"], DEFAULTS["host"])
         assert (a.max_mb, a.max_bytes) == (25.0, 25 * 1024 * 1024)
         assert (a.block_private_urls, a.block_local_files, a.dry_run) == (False, False, False)
+        assert a.allow_unicode is False                # output is ASCII-only by default
 
     def test_environment_fills_unset_options(self):
         """Environment variables, including ``ALT_MAX_CHARS``, fill what flags and payload leave."""
-        a = resolved([], {}, {"ALT_MAX_CHARS": "125", "OLLAMA_MODEL": "llava", "ALT_MAX_MB": "2"})
-        assert (a.max_chars, a.model, a.max_bytes) == (125, "llava", 2 * 1024 * 1024)
+        a = resolved([], {}, {"ALT_MAX_CHARS": "125", "OLLAMA_MODEL": "llava", "ALT_MAX_MB": "2",
+                              "ALT_ALLOW_UNICODE": "1"})
+        assert (a.max_chars, a.model, a.max_bytes, a.allow_unicode) == (125, "llava", 2 * 1024 * 1024, True)
 
     def test_payload_beats_environment(self):
         """A payload value overrides the environment."""
@@ -142,10 +144,6 @@ class TestApplyOptions:
         """A value that isn't recognisably on or off is ``invalid_url``."""
         with pytest.raises(ImageError, match="allow_unicode must be a boolean"):
             resolved([], {"allow_unicode": "sometimes"})
-
-    def test_allow_unicode_defaults_off(self):
-        """Without flag, payload or environment, output is ASCII-only."""
-        assert resolved([], {}).allow_unicode is False
 
     def test_payload_dry_run(self):
         """Only a literal ``true`` in the payload turns on dry run."""

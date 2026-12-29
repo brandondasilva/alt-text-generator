@@ -78,10 +78,10 @@ def test_clean_text_is_ascii_by_default(raw, expected):
     assert out.isascii()
 
 
-@pytest.mark.parametrize("ch", [chr(c) for c in range(0x80, 0x3000, 53)])
-def test_to_ascii_never_leaks_non_ascii(ch):
-    """Whatever the input, the output is pure ASCII (sampled across many blocks)."""
-    assert to_ascii(f"a{ch}b").isascii()
+def test_to_ascii_never_leaks_non_ascii():
+    """Every non-ASCII character below the surrogates, plus emoji planes, comes out as ASCII."""
+    text = "".join(map(chr, [*range(0x80, 0xD800), *range(0x1F000, 0x1FB00)]))
+    assert to_ascii(text).isascii()
 
 
 def test_clean_text_never_shortens_body():

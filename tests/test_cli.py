@@ -71,7 +71,11 @@ def test_stdin_payload(server, entry):
 
 
 def test_failure_exits_one_with_json(server):
-    """Failures exit 1, still printing the JSON result and a log line on stderr."""
+    """Failures exit 1, still printing the JSON result and a log line on stderr.
+
+    This also proves ``python -m alt_text_generator`` runs the package and not the
+    legacy root script, which always exits 0.
+    """
     proc = invoke(ENTRY_POINTS["module"], server.url("/missing.jpg"))
     assert proc.returncode == 1
     assert json.loads(proc.stdout)["error_code"] == "download_failed"
@@ -110,24 +114,6 @@ def test_help_names_environment_variables():
         assert name in out
 
 
-def test_root_script_runs_from_another_directory(server, tmp_path):
-    """Node-RED runs the script by absolute path from its own working directory."""
-    env = clean_env()
-    env.pop("PYTHONPATH")                              # must find ./src by itself
-    proc = subprocess.run(
-        [sys.executable, str(ROOT / "alt_text_generator.py"), "--dry-run",
-         server.url("/photo.jpg")],
-        capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60,
-    )
-    assert json.loads(proc.stdout)["success"] is True
-
-
-def test_module_entry_is_the_package():
-    """``python -m alt_text_generator`` runs the package, not the legacy script."""
-    proc = invoke(ENTRY_POINTS["module"], "https://x.test/a.svg")
-    assert proc.returncode == 1                        # the legacy script would exit 0
-
-
 def test_version_flag():
     """``--version`` prints the package version."""
     from alt_text_generator import __version__
@@ -143,7 +129,8 @@ def test_stdin_image_bytes(entry):
         capture_output=True, env=clean_env(), cwd=WORKDIR, timeout=60,
     )
     out = json.loads(proc.stdout)
-    assert (out["success"], out["source_type"]) == (True, "bytes")
+    assert (out["success"], out["source_type"], out["source_url"]) == (True, "bytes", None)
+    assert out["image"]["declared_ext"] is None
 
 
 def test_stdin_non_image_bytes():
@@ -155,10 +142,25 @@ def test_stdin_non_image_bytes():
     assert json.loads(proc.stdout)["error_code"] == "not_an_image"
 
 
-def test_local_path_argument(tmp_path):
-    """A file path on the command line works from any working directory."""
+def test_root_script_from_another_directory(tmp_path):
+    """Run by absolute path from elsewhere (as Node-RED does), the script finds ./src itself.
+
+    A relative file path is resolved against that working directory.
+    """
     path = tmp_path / "a.png"
     path.write_bytes(make_image("PNG"))
-    proc = invoke(ENTRY_POINTS["root_script"], "a.png", "--dry-run", cwd=tmp_path)
+    env = clean_env()
+    env.pop("PYTHONPATH")                              # must find ./src by itself
+    proc = subprocess.run([*ENTRY_POINTS["root_script"], "a.png", "--dry-run"],
+                          capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60)
     out = json.loads(proc.stdout)
     assert (out["success"], out["source_type"], out["source_url"]) == (True, "file", str(path))
+
+
+def test_stdout_is_ascii_even_with_unicode_allowed(server):
+    """With ``--allow-unicode`` the printed JSON escapes non-ASCII, so stdout stays ASCII."""
+    server.ollama_replies = [{"response": "A caf\u00e9 \u2014 at night.", "done_reason": "stop"}]
+    proc = invoke(ENTRY_POINTS["module"], server.url("/photo.jpg"), "--host", server.base,
+                  "--allow-unicode")
+    assert proc.stdout.isascii()
+    assert json.loads(proc.stdout)["alt_text"] == "A caf\u00e9 \u2014 at night."

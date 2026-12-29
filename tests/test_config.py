@@ -25,11 +25,8 @@ class TestLoadEnv:
                     "block_local_files", "exit_zero", "allow_unicode"):
             assert env[key] == DEFAULTS[key], key
         assert env["max_bytes"] == 25 * 1024 * 1024
+        assert env["max_edge"] == 1024                 # it was 1028, a typo
         assert BASE_ALLOWED_EXT <= env["allowed_ext"]
-
-    def test_max_edge_default_is_1024(self):
-        """The longest-edge default is 1024 px (it was 1028, a typo)."""
-        assert load_env({})["max_edge"] == 1024
 
     def test_values_parsed(self):
         """Numbers, booleans, lists and the host are all parsed."""

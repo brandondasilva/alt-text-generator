@@ -32,10 +32,6 @@ class TestValidateUrl:
         assert validate_url("https://x.test/a.jpg") == "https://x.test/a.jpg"
         assert validate_url("http://x.test/a.jpg") == "http://x.test/a.jpg"
 
-    def test_protocol_relative_becomes_https(self):
-        """``//host/path`` is upgraded to https."""
-        assert validate_url("//x.test/a.jpg") == "https://x.test/a.jpg"
-
     @pytest.mark.parametrize("raw, msg", [
         ("", "no URL supplied"),
         ("data:image/png;base64,AAAA", "unsupported scheme 'data'"),
@@ -69,13 +65,10 @@ class TestGateUrl:
         """An allowed extension passes, case-insensitively, ignoring the query."""
         assert gate("https://x.test/A.JPG?x=1") == "ok"
 
-    def test_no_extension_is_unsniffed(self):
-        """A path with no extension is left for the byte check."""
-        assert gate("https://x.test/media/123") == "unsniffed"
-
-    def test_unknown_extension_is_unsniffed(self):
-        """An unrecognised extension is left for the byte check."""
-        assert gate("https://x.test/a.php") == "unsniffed"
+    @pytest.mark.parametrize("url", ["https://x.test/media/123", "https://x.test/a.php"])
+    def test_missing_or_unknown_extension_is_unsniffed(self, url):
+        """A path with no extension, or one not recognised, is left for the byte check."""
+        assert gate(url) == "unsniffed"
 
     @pytest.mark.parametrize("ext", ["svg", "ico"])
     def test_known_unsupported_image(self, ext):

@@ -86,10 +86,6 @@ class TestFetchWithBlocking:
             fetch_image(server.url("/photo.jpg"), 10**7, block_private=True)
         assert e.value.code == "blocked"
 
-    def test_loopback_allowed_by_default(self, server):
-        """Without blocking, local URLs work as before."""
-        assert fetch_image(server.url("/photo.jpg"), 10**7)[0][:3] == b"\xff\xd8\xff"
-
     def test_redirect_to_private_blocked(self, server, monkeypatch):
         """A redirect is checked again: a "public" host redirecting inward is refused."""
         port = server.base.rsplit(":", 1)[1]

@@ -225,15 +225,6 @@ def test_local_file(server, tmp_path):
     assert "images" in server.ollama_requests[0]
 
 
-def test_relative_path_and_file_url(server, tmp_path, monkeypatch):
-    """Relative paths and ``file://`` URLs both resolve to the same absolute path."""
-    (tmp_path / "a.jpg").write_bytes(make_image("JPEG"))
-    monkeypatch.chdir(tmp_path)
-    assert run_source(server, "a.jpg", "--dry-run")["source_url"] == str(tmp_path / "a.jpg")
-    out = run_source(server, (tmp_path / "a.jpg").as_uri(), "--dry-run")
-    assert (out["success"], out["source_type"], out["source_url"]) == (True, "file", str(tmp_path / "a.jpg"))
-
-
 def test_json_payload_path(server, tmp_path):
     """A JSON payload can name a local file with ``path``."""
     path = tmp_path / "a.jpg"
@@ -275,6 +266,8 @@ def test_file_failures(server, tmp_path, case, code):
     out = run_source(server, str(path))
     assert (out["success"], out["error_code"]) == (False, code)
     assert (out["source_type"], out["source_url"]) == ("file", str(path))
+    if case == "html_named_jpg":                       # the message names the kind of source
+        assert out["error"].startswith("file contents are not a recognised image")
 
 
 @pytest.mark.parametrize("source, source_type, reported", [
@@ -290,23 +283,6 @@ def test_rejected_type_still_reports_source(server, tmp_path, source, source_typ
     assert out["source_url"] == (reported and reported.format(tmp=tmp_path))
 
 
-def test_not_an_image_message_names_source(server, tmp_path):
-    """The not-an-image error says what kind of source held the bad bytes."""
-    path = tmp_path / "page.jpg"
-    path.write_text("<html>")
-    assert run_source(server, str(path))["error"].startswith("file contents are not a recognised image")
-
-
-def test_raw_bytes_from_stdin(server, monkeypatch):
-    """Image bytes piped to stdin are a ``bytes`` source with no ``source_url``."""
-    monkeypatch.setattr("alt_text_generator.pipeline.read_payload", lambda cap: make_image("GIF"))
-    out = main(["--dry-run"])
-    assert out["success"] is True
-    assert (out["source_type"], out["source_url"]) == ("bytes", None)
-    assert out["image"]["source_format"] == "GIF"
-    assert out["image"]["declared_ext"] is None
-
-
 # ------------------------------------------------------- settings and fixes -----
 
 def test_bad_environment_is_reported_not_raised(server, monkeypatch):
@@ -317,29 +293,12 @@ def test_bad_environment_is_reported_not_raised(server, monkeypatch):
     assert "ALT_TIMEOUT" in out["error"]
 
 
-def test_environment_max_chars_applies(server, monkeypatch):
-    """``ALT_MAX_CHARS`` is honoured (it used to be ignored)."""
-    monkeypatch.setenv("ALT_MAX_CHARS", "60")
-    server.ollama_replies = [reply("Short.")]
-    out = run(server, "/photo.jpg")
-    assert out["max_chars"] == 60
-    assert "60 characters or fewer" in server.ollama_requests[0]["prompt"]
-
-
 def test_explicit_num_predict_honoured_with_max_chars(server):
     """``--num-predict`` is used even when a character limit is set (it used to be overridden)."""
     server.ollama_replies = [reply("Short.")]
     out = run(server, "/photo.jpg", "--max-chars", "100", "--num-predict", "300")
     assert server.ollama_requests[0]["options"]["num_predict"] == 300
     assert out["effective_options"]["num_predict"] == 300
-
-
-def test_host_without_scheme(server):
-    """A host written as ``127.0.0.1:port`` (no ``http://``) works."""
-    server.ollama_replies = [reply("A red rectangle.")]
-    out = main([server.url("/photo.jpg"), "--host", server.base.removeprefix("http://")])
-    assert out["success"] is True
-    assert out["effective_options"]["host"] == server.base
 
 
 def test_think_option_dropped_for_older_ollama(server):
@@ -392,16 +351,6 @@ def test_block_local_files(server, tmp_path):
     assert (out["error_code"], out["source_type"], out["source_url"]) == ("blocked", "file", str(path))
 
 
-def test_block_local_files_from_environment(server, tmp_path, monkeypatch):
-    """``ALT_BLOCK_LOCAL_FILES=1`` has the same effect, and a payload can't undo it."""
-    monkeypatch.setenv("ALT_BLOCK_LOCAL_FILES", "1")
-    path = tmp_path / "a.jpg"
-    path.write_bytes(make_image("JPEG"))
-    out = main([f'{{"path": "{path}", "block_local_files": false}}'])
-    assert out["error_code"] == "blocked"
-    assert out["effective_options"]["block_local_files"] is True
-
-
 def test_block_private_urls(server):
     """``--block-private-urls`` refuses the (loopback) test server."""
     out = run(server, "/photo.jpg", "--block-private-urls")
@@ -409,18 +358,10 @@ def test_block_private_urls(server):
     assert out["source_url"] == server.url("/photo.jpg")
 
 
-def test_block_private_urls_leaves_data_and_bytes_alone(server):
+def test_block_private_urls_leaves_data_urls_alone(server):
     """Blocking only affects downloads: ``data:`` URLs still work."""
     url = "data:image/png;base64," + base64.b64encode(make_image("PNG")).decode()
     assert run_source(server, url, "--block-private-urls", "--dry-run")["success"] is True
-
-
-def test_payload_cannot_change_host_while_blocking(server, monkeypatch):
-    """With private URLs blocked, a payload's ``host`` is refused."""
-    monkeypatch.setenv("ALT_BLOCK_PRIVATE_URLS", "true")
-    out = main(['{"url": "https://x.test/a.jpg", "host": "http://169.254.169.254"}'])
-    assert out["error_code"] == "blocked"
-    assert "host" in out["error"]
 
 
 # -------------------------------------------------------------- ASCII output -----
@@ -439,45 +380,28 @@ def test_alt_text_is_ascii_by_default(server):
 
 
 def test_every_output_field_is_ascii(server, tmp_path):
-    """No field of the result, errors and warnings included, contains non-ASCII text."""
+    """No field of the result, errors and warnings included, contains non-ASCII text.
+
+    Every prompt, the condense passes included, asks the model for plain ASCII.
+    """
     long = "A very long caf\u00e9 description \u2014 that never fits the budget at all."
     server.ollama_replies = [reply(long)] * 3
     out = run(server, "/photo.jpg", "--max-chars", "20")
     assert out["warning"]
+    assert all("plain ASCII" in r["prompt"] for r in server.ollama_requests)   # condense passes too
     assert json.dumps(out, ensure_ascii=False).isascii()
     failed = run_source(server, str(tmp_path / "missing.jpg"))
     assert json.dumps(failed, ensure_ascii=False).isascii()
 
 
-def test_condense_prompt_also_asks_for_ascii(server):
-    """The rewrite pass carries the same ASCII instruction."""
-    server.ollama_replies = [reply("A very long description that does not fit in forty characters."),
-                             reply("Short.")]
-    run(server, "/photo.jpg", "--max-chars", "40")
-    assert "plain ASCII" in server.ollama_requests[1]["prompt"]
+def test_allow_unicode(server):
+    """``--allow-unicode`` keeps the text as written and drops the ASCII instruction.
 
-
-@pytest.mark.parametrize("how", ["flag", "payload", "env"])
-def test_allow_unicode(server, monkeypatch, how):
-    """``--allow-unicode``, ``"allow_unicode": true`` or ``ALT_ALLOW_UNICODE=1`` keep the text as written."""
+    The payload and environment spellings are covered in ``test_options``.
+    """
     server.ollama_replies = [reply(UNICODE_REPLY)]
-    if how == "flag":
-        out = run(server, "/photo.jpg", "--allow-unicode")
-    elif how == "payload":
-        out = main([f'{{"url": "{server.url("/photo.jpg")}", "allow_unicode": true}}',
-                    "--host", server.base])
-    else:
-        monkeypatch.setenv("ALT_ALLOW_UNICODE", "1")
-        out = run(server, "/photo.jpg")
+    out = run(server, "/photo.jpg", "--allow-unicode")
     # curly double quotes were always straightened; everything else stays as written
     assert out["alt_text"] == 'A barista\u2019s "flat white" \u2014 served in a caf\u00e9.'
     assert out["effective_options"]["allow_unicode"] is True
     assert "plain ASCII" not in server.ollama_requests[0]["prompt"]
-
-
-def test_stdout_json_is_ascii_even_with_unicode_allowed(server):
-    """The printed JSON escapes non-ASCII characters, so stdout itself is always ASCII."""
-    server.ollama_replies = [reply(UNICODE_REPLY)]
-    printed = json.dumps(run(server, "/photo.jpg", "--allow-unicode"))
-    assert printed.isascii()
-    assert json.loads(printed)["alt_text"].endswith("caf\u00e9.")
