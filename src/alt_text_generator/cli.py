@@ -23,8 +23,14 @@ Usage:
     echo '{"path":"photo.jpg"}' | alt-text
     alt-text < photo.jpg
 
+    alt-text photo.jpg --provider openai --model <name>   (key in OPENAI_API_KEY)
+
 Large data: URLs are best sent on stdin (inside a JSON payload or alone):
 operating systems limit the size of a single command-line argument.
+
+API keys are read only from the environment (ALT_API_KEY, or the provider's own
+variable such as OPENAI_API_KEY), never from a flag, where other users of the
+machine could see them in the process list, and never from a payload.
 
 For input you don't control (webhooks, forms, bots), use --block-private-urls
 and --block-local-files (or their ALT_* variables); see `network`.
@@ -40,6 +46,7 @@ from ._version import __version__
 from .config import DEFAULTS, load_env
 from .errors import ImageError
 from .pipeline import run as run_pipeline
+from .providers import OllamaProvider, available_providers
 
 
 def parse_args(argv):
@@ -62,9 +69,12 @@ def parse_args(argv):
     d = DEFAULTS
     p = argparse.ArgumentParser(
         description="Generate full alt text for an image (URL, local file, or data: URL) "
-                    "via a local Ollama model. With no source argument, reads a source, "
-                    "JSON payload, or raw image bytes from stdin.",
+                    "with a vision model: local Ollama by default, or any OpenAI-compatible "
+                    "API. With no source argument, reads a source, JSON payload, or raw "
+                    "image bytes from stdin.",
         epilog="Precedence: CLI flag > JSON payload value > environment variable > default. "
+               "API keys come from the environment only: ALT_API_KEY, or the provider's own "
+               "variable (OPENAI_API_KEY for openai). "
                "Exit status: 0 on success, 1 on failure (see --exit-zero).",
     )
     p.add_argument("url", nargs="?", metavar="source",
@@ -85,15 +95,20 @@ def parse_args(argv):
                            f"(env ALT_ATTEMPTS, default {d['attempts']})")
 
     model = p.add_argument_group("model")
+    model.add_argument("--provider", default=None,
+                       help=f"model provider: {', '.join(available_providers())} "
+                            f"(env ALT_PROVIDER, default {d['provider']})")
     model.add_argument("--model", default=None,
-                       help=f"model name (env OLLAMA_MODEL, default {d['model']})")
+                       help=f"model name (env ALT_MODEL; for ollama also OLLAMA_MODEL, default "
+                            f"{OllamaProvider.default_model}; openai has no default)")
     model.add_argument("--host", default=None,
-                       help=f"Ollama address, e.g. localhost:11434 (env OLLAMA_HOST, default {d['host']})")
+                       help=f"the provider's base URL (env ALT_HOST; for ollama also OLLAMA_HOST, "
+                            f"default {OllamaProvider.default_host}; for openai also OPENAI_BASE_URL)")
     model.add_argument("--keep-alive", default=None,
-                       help=f"how long the model stays loaded (env OLLAMA_KEEP_ALIVE, "
+                       help=f"how long Ollama keeps the model loaded (env OLLAMA_KEEP_ALIVE, "
                             f"default {d['keep_alive']})")
     model.add_argument("--num-ctx", type=int, default=None,
-                       help=f"context window (env ALT_NUM_CTX, default {d['num_ctx']})")
+                       help=f"Ollama context window (env ALT_NUM_CTX, default {d['num_ctx']})")
     model.add_argument("--num-predict", type=int, default=None,
                        help="token cap; -1 = none. Default: none, or derived from --max-chars "
                             "(env ALT_NUM_PREDICT)")
@@ -134,7 +149,8 @@ def main(argv=None) -> dict:
             ``sys.argv[1:]``.
 
     Returns:
-        The result dict described in ``pipeline.run``.
+        The result dict described in ``pipeline._run``. For use from Python,
+        prefer ``generate_alt_text``, which takes settings as arguments.
     """
     return run_pipeline(parse_args(sys.argv[1:] if argv is None else argv))
 

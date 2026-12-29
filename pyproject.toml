@@ -10,7 +10,7 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Brandon Da Silva" }]
-keywords = ["alt-text", "accessibility", "a11y", "image-description", "ollama", "vision"]
+keywords = ["alt-text", "accessibility", "a11y", "image-description", "ollama", "openai", "vision"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

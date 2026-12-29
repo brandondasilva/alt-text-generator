@@ -4,10 +4,12 @@ Precedence for every option:
     explicit CLI flag  >  JSON payload value  >  environment variable  >  default
 
 Environment (all optional):
-    OLLAMA_HOST             http://localhost:11434 (a bare "host:port" or Ollama's own
-                            bind form such as "0.0.0.0:11434" also works)
-    OLLAMA_MODEL            qwen3.5:4b
-    OLLAMA_KEEP_ALIVE       30m
+    ALT_PROVIDER            ollama (or openai, or a provider added by a plugin)
+    ALT_HOST                the provider's base URL; for ollama, a bare "host:port" or
+                            Ollama's own bind form such as "0.0.0.0:11434" also works
+    ALT_MODEL               the model name
+    ALT_API_KEY             API key sent as a bearer token (never from a payload)
+    OLLAMA_KEEP_ALIVE       30m   (ollama only)
     ALT_NUM_CTX             8192
     ALT_NUM_PREDICT         unset (no limit, or a cap derived from ALT_MAX_CHARS)
     ALT_MAX_CHARS           0     (0 = no limit)
@@ -24,6 +26,11 @@ Environment (all optional):
     ALT_ALLOW_UNICODE       0     (1 = keep accents, other scripts and typographic
                                   punctuation; by default alt text is plain ASCII)
 
+Each provider also reads its own variables, after the ALT_* ones:
+    ollama   OLLAMA_HOST (default http://localhost:11434), OLLAMA_MODEL (default qwen3.5:4b)
+    openai   OPENAI_BASE_URL (default https://api.openai.com/v1), OPENAI_API_KEY;
+             there is no default model, so ALT_MODEL or --model is required
+
 Booleans accept 1/0, true/false, yes/no and on/off, in any case.
 
 Settings are read when a request runs, not when this module is imported, so a
@@ -32,11 +39,12 @@ instead of crashing the program.
 
 Attributes:
     DEFAULTS: Built-in value of every setting. ``allowed_ext`` is ``None`` here,
-        meaning "the base formats plus whatever optional decoders are installed".
+        meaning "the base formats plus whatever optional decoders are installed";
+        ``host``, ``model`` and ``api_key`` are ``None``, meaning "ask the provider".
     ENV_VARS: Setting name -> environment variable that overrides it.
     BASE_ALLOWED_EXT: Formats Pillow can always decode.
-    OLLAMA_DEFAULT_PORT: Port added to a host given without scheme or port,
-        matching how Ollama itself reads ``OLLAMA_HOST``.
+    OLLAMA_DEFAULT_PORT: Port ``normalize_host`` adds by default to a host given
+        without scheme or port, matching how Ollama itself reads ``OLLAMA_HOST``.
 """
 
 from __future__ import annotations
@@ -49,8 +57,10 @@ from .errors import ImageError
 from .imaging import optional_decoder_exts
 
 DEFAULTS = {
-    "host": "http://localhost:11434",
-    "model": "qwen3.5:4b",
+    "provider": "ollama",
+    "host": None,
+    "model": None,
+    "api_key": None,
     "keep_alive": "30m",
     "num_ctx": 8192,
     "num_predict": None,
@@ -68,8 +78,10 @@ DEFAULTS = {
 }
 
 ENV_VARS = {
-    "host": "OLLAMA_HOST",
-    "model": "OLLAMA_MODEL",
+    "provider": "ALT_PROVIDER",
+    "host": "ALT_HOST",
+    "model": "ALT_MODEL",
+    "api_key": "ALT_API_KEY",
     "keep_alive": "OLLAMA_KEEP_ALIVE",
     "num_ctx": "ALT_NUM_CTX",
     "num_predict": "ALT_NUM_PREDICT",
@@ -99,15 +111,19 @@ def load_env(environ: Mapping[str, str] | None = None) -> dict:
     """Read every setting from the environment, falling back to ``DEFAULTS``.
 
     Unset and empty variables both mean "use the default". Numbers are parsed
-    and raised to a sensible minimum, the host is normalised with
-    ``normalize_host``, and ``max_bytes`` is derived from ``max_mb``.
+    and raised to a sensible minimum, and ``max_bytes`` is derived from
+    ``max_mb``. ``ALT_HOST`` is checked here but kept as written: it is
+    normalised once the provider, and so its default port, is known. The
+    provider's own variables (``OLLAMA_HOST``, ``OPENAI_API_KEY``, ...) are
+    read later, from the ``environ`` entry, for the same reason.
 
     Args:
         environ: Mapping to read from. Defaults to ``os.environ``.
 
     Returns:
         A dict with every key in ``DEFAULTS`` (``allowed_ext`` resolved to a
-        set of lowercase extensions without dots), plus ``max_bytes``.
+        set of lowercase extensions without dots), plus ``max_bytes`` and
+        ``environ``, the mapping that was read.
 
     Raises:
         ImageError: ``invalid_config`` naming the variable, if a value can't be
@@ -116,8 +132,7 @@ def load_env(environ: Mapping[str, str] | None = None) -> dict:
     environ = os.environ if environ is None else environ
 
     def raw(key):
-        value = environ.get(ENV_VARS[key])
-        return None if value is None or value.strip() == "" else value.strip()
+        return env_value(environ, ENV_VARS[key])
 
     def number(key, caster, minimum):
         value = raw(key)
@@ -138,9 +153,15 @@ def load_env(environ: Mapping[str, str] | None = None) -> dict:
             "invalid_config", f"ALT_NUM_PREDICT must be a whole number, got {num_predict!r}"
         ) from None
 
+    host = raw("host")
+    if host is not None:
+        normalize_host(host, source=ENV_VARS["host"])          # report a bad value early
+
     settings = {
-        "host": normalize_host(raw("host") or DEFAULTS["host"], source=ENV_VARS["host"]),
-        "model": raw("model") or DEFAULTS["model"],
+        "provider": (raw("provider") or DEFAULTS["provider"]).lower(),
+        "host": host,
+        "model": raw("model"),
+        "api_key": raw("api_key"),
         "keep_alive": raw("keep_alive") or DEFAULTS["keep_alive"],
         "num_ctx": number("num_ctx", int, 1024),
         "num_predict": num_predict,
@@ -157,7 +178,22 @@ def load_env(environ: Mapping[str, str] | None = None) -> dict:
         "allow_unicode": parse_bool(raw("allow_unicode"), "allow_unicode"),
     }
     settings["max_bytes"] = mb_to_bytes(settings["max_mb"])
+    settings["environ"] = environ
     return settings
+
+
+def env_value(environ: Mapping[str, str], name: str | None) -> str | None:
+    """Read one environment variable, treating unset, empty and blank alike.
+
+    Args:
+        environ: The mapping to read from.
+        name: The variable name, or ``None``.
+
+    Returns:
+        The stripped value, or ``None``.
+    """
+    value = environ.get(name) if name else None
+    return None if value is None or value.strip() == "" else value.strip()
 
 
 def mb_to_bytes(max_mb: float) -> int:
@@ -215,13 +251,15 @@ def parse_bool(value: str | None, key: str) -> bool:
     )
 
 
-def normalize_host(value: str, *, source: str = "host") -> str:
+def normalize_host(value: str, *, source: str = "host",
+                   default_port: int | None = OLLAMA_DEFAULT_PORT) -> str:
     """Turn any reasonable way of writing the model server's address into a base URL.
 
     * A trailing slash is removed.
-    * With no scheme, ``http://`` is added, plus port 11434 if no port is given.
-      This matches how Ollama reads its own ``OLLAMA_HOST``, so a value set for
-      the server (e.g. ``0.0.0.0:11434``) also works here.
+    * With no scheme, ``http://`` is added, plus ``default_port`` if no port is
+      given. For Ollama (port 11434) this matches how Ollama reads its own
+      ``OLLAMA_HOST``, so a value set for the server (e.g. ``0.0.0.0:11434``)
+      also works here.
     * Credentials (``user:pass@``) and a path prefix are kept.
     * The "listen on all interfaces" addresses ``0.0.0.0`` and ``::`` aren't
       valid places to connect to on every platform, so they become ``localhost``.
@@ -230,6 +268,8 @@ def normalize_host(value: str, *, source: str = "host") -> str:
         value: The host as configured, e.g. ``"localhost:11434"`` or
             ``"https://ollama.example.com"``.
         source: Where the value came from, for the error message.
+        default_port: Port added when the value has neither scheme nor port, or
+            ``None`` to add none.
 
     Returns:
         A base URL such as ``http://localhost:11434``, without a trailing slash.
@@ -258,7 +298,7 @@ def normalize_host(value: str, *, source: str = "host") -> str:
     if hostname in _UNSPECIFIED_HOSTS:
         hostname = "localhost"
     if port is None and not had_scheme:
-        port = OLLAMA_DEFAULT_PORT
+        port = default_port
 
     userinfo = parsed.netloc.rpartition("@")[0]
     netloc = f"[{hostname}]" if ":" in hostname else hostname

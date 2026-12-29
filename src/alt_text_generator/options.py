@@ -11,10 +11,13 @@ Attributes:
         means the value is not clamped. Minimums also apply to CLI flags.
     LOCKED_WHEN_BLOCKING: Options a payload may not set while private URLs are
         blocked, because they would let the payload choose where requests go.
+        The same options are refused whenever an API key is configured, so a
+        payload can never send the key to a server of its choosing.
 
 Security settings (``block_private_urls``, ``block_local_files``) can only be
 turned on by a CLI flag or environment variable, never by the payload: the
-payload is the part of the input that may come from someone else.
+payload is the part of the input that may come from someone else. For the same
+reason a payload can't supply an API key.
 """
 
 from __future__ import annotations
@@ -22,8 +25,9 @@ from __future__ import annotations
 import json
 import sys
 
-from .config import mb_to_bytes, normalize_host
+from .config import ENV_VARS, env_value, mb_to_bytes, normalize_host
 from .errors import ImageError
+from .providers import get_provider
 
 PAYLOAD_SOURCE_KEYS = ("url", "image_url", "path", "file", "thumbnail", "value", "payload")
 STDIN_SLACK_BYTES = 1024 * 1024
@@ -145,8 +149,26 @@ def boolean(value) -> bool:
     raise ValueError(value)
 
 
+def provider_name(value) -> str:
+    """Read a provider name: a non-empty string, compared case-insensitively.
+
+    Args:
+        value: The payload or settings value.
+
+    Returns:
+        The lowercased, stripped name.
+
+    Raises:
+        ValueError: If the value isn't a non-empty string.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(value)
+    return value.strip().lower()
+
+
 # key -> (argparse attribute, caster, minimum). minimum=None means no clamping.
 OPTION_SPEC = {
+    "provider":      ("provider",      provider_name, None),
     "max_chars":     ("max_chars",     int,   0),
     "attempts":      ("attempts",      int,   1),
     "max_edge":      ("max_edge",      int,   64),
@@ -161,7 +183,7 @@ OPTION_SPEC = {
     "allow_unicode": ("allow_unicode", boolean, None),
 }
 
-LOCKED_WHEN_BLOCKING = frozenset({"host"})
+LOCKED_WHEN_BLOCKING = frozenset({"host", "provider"})
 
 
 def apply_options(args, opts: dict, env: dict) -> None:
@@ -176,19 +198,23 @@ def apply_options(args, opts: dict, env: dict) -> None:
     ``num_predict`` becomes ``-1`` (unlimited); ``None`` means "derive it from
     ``max_chars``". A ``max_chars`` of ``0``, ``"0"`` or any boolean in the
     payload means "no limit". A payload can turn ``dry_run`` on but never off.
-    The host is normalised with ``config.normalize_host``. Afterwards,
+    Once the provider is known, the host, model and API key are completed
+    from its defaults (see ``resolve_connection``). Afterwards,
     ``args.max_bytes`` holds the size cap in bytes.
 
     Args:
-        args: Namespace from ``cli.parse_args``. Modified in place.
+        args: Namespace from ``cli.parse_args``, or one built from
+            ``api.Settings`` (which may also carry ``api_key``). Modified in place.
         opts: The options dict returned by ``parse_input``.
         env: Settings from ``config.load_env``.
 
     Raises:
         ImageError: ``invalid_url`` if a payload value can't be converted to the
             option's type; ``blocked`` if the payload tries to set an option in
-            ``LOCKED_WHEN_BLOCKING`` while private URLs are blocked;
-            ``invalid_config`` if the host is malformed.
+            ``LOCKED_WHEN_BLOCKING`` while private URLs are blocked or an API
+            key is configured; ``invalid_config`` if the provider is unknown,
+            the host is malformed, or no model is set for a provider without a
+            default one.
     """
     # security settings: flag or environment only, never the payload
     args.block_private_urls = bool(args.block_private_urls or env["block_private_urls"])
@@ -197,6 +223,7 @@ def apply_options(args, opts: dict, env: dict) -> None:
     if opts.get("dry_run") is True:
         args.dry_run = True
 
+    from_payload = set()
     for key, (attr, caster, _) in OPTION_SPEC.items():
         if getattr(args, attr) is not None:      # explicit CLI flag -> wins outright
             continue
@@ -218,12 +245,16 @@ def apply_options(args, opts: dict, env: dict) -> None:
                 "invalid_url", f"{key} must be a {caster.__name__}, got {value!r}"
             ) from None
         setattr(args, attr, converted)
+        from_payload.add(key)
 
     if isinstance(opts.get("context"), str) and args.context is None:
         args.context = opts["context"].strip()
     args.context = (args.context or "").strip()
 
     # environment / built-in default for anything still unset
+    host_source = "host"
+    if args.host is None and env["host"] is not None:
+        host_source = ENV_VARS["host"]
     for attr, _, _ in OPTION_SPEC.values():
         if getattr(args, attr) is None:
             setattr(args, attr, env[attr])
@@ -236,5 +267,57 @@ def apply_options(args, opts: dict, env: dict) -> None:
     if args.num_predict is not None and args.num_predict < 0:
         args.num_predict = -1
 
-    args.host = normalize_host(args.host)
+    resolve_connection(args, env, host_source=host_source)
+    if from_payload & LOCKED_WHEN_BLOCKING and args.api_key:
+        locked = ", ".join(sorted(from_payload & LOCKED_WHEN_BLOCKING))
+        raise ImageError(
+            "blocked", f"the payload may not set {locked} while an API key is configured"
+        )
     args.max_bytes = mb_to_bytes(args.max_mb)
+
+
+def resolve_connection(args, env: dict, *, host_source: str = "host") -> None:
+    """Complete the provider, host, model and API key on ``args`` in place.
+
+    ``args.provider`` must already hold a name; it is checked and replaced by
+    the provider's canonical name. Then, for each of the others, the first
+    value found wins:
+
+    * host: ``args.host`` (flag, payload or ``ALT_HOST``), the provider's own
+      variable (e.g. ``OLLAMA_HOST``), the provider's default. It is then
+      normalised with the provider's default port.
+    * model: ``args.model`` (flag, payload or ``ALT_MODEL``), the provider's
+      own variable (e.g. ``OLLAMA_MODEL``), the provider's default.
+    * API key: ``args.api_key`` (Python settings only), ``ALT_API_KEY``, the
+      provider's own variable (e.g. ``OPENAI_API_KEY``).
+
+    Args:
+        args: The namespace being resolved. ``args.api_key`` is created if missing.
+        env: Settings from ``config.load_env``.
+        host_source: Where ``args.host`` came from, for error messages.
+
+    Raises:
+        ImageError: ``invalid_config`` if the provider is unknown, the host is
+            malformed, or no model is set and the provider has no default.
+    """
+    cls = get_provider(args.provider)
+    environ = env["environ"]
+    args.provider = cls.name
+
+    host = args.host
+    if host is None:
+        host = env_value(environ, cls.host_env)
+        host_source = cls.host_env or "host"
+    if host is None:
+        host = cls.default_host
+    args.host = normalize_host(host, source=host_source, default_port=cls.default_port)
+
+    args.model = args.model or env_value(environ, cls.model_env) or cls.default_model
+    if not args.model:
+        raise ImageError(
+            "invalid_config",
+            f"provider {cls.name!r} has no default model - pass --model or set {ENV_VARS['model']}",
+        )
+
+    args.api_key = (getattr(args, "api_key", None) or env["api_key"]
+                    or env_value(environ, cls.api_key_env))

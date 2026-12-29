@@ -14,13 +14,14 @@ class ImageError(Exception):
 
     Codes currently in use:
 
-    * ``invalid_config``: an environment variable or the host setting can't be
-      parsed.
+    * ``invalid_config``: a setting can't be used: an environment variable or
+      ``Settings`` value can't be parsed, the provider is unknown, the host is
+      malformed, or no model is set for a provider without a default one.
     * ``invalid_url``: the input is empty, malformed, or not a usable source
       (bad JSON, unsupported URL scheme, malformed ``data:`` URL).
     * ``blocked``: refused by a security setting (a private-network URL or
-      redirect, a local file, or a payload trying to change the host), or a
-      redirect to a non-http(s) URL.
+      redirect, a local file, or a payload trying to change the host or
+      provider), or a redirect to a non-http(s) URL.
     * ``file_not_found``: a local path or ``file://`` URL points at nothing.
     * ``file_unreadable``: a local path exists but isn't a readable, non-empty
       regular file.
@@ -35,17 +36,21 @@ class ImageError(Exception):
 
     Attributes:
         code: Short, stable identifier for the kind of failure.
+        result: The full result dict, when raised by
+            ``generate_alt_text(..., raise_on_error=True)``; otherwise ``None``.
     """
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, result: dict | None = None):
         """Create the error.
 
         Args:
             code: Machine-readable failure code (see the class docstring).
             message: Human-readable explanation, used as ``str(exc)``.
+            result: The full result dict, if there is one.
         """
         super().__init__(message)
         self.code = code
+        self.result = result
 
 
 def log(msg: str) -> None:

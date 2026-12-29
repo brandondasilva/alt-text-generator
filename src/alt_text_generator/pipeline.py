@@ -3,12 +3,17 @@
 The description is always returned whole: nothing here ever slices the text or
 appends "...". A character limit is a constraint handed to the model - if a pass
 overshoots, the draft is fed back for a concise rewrite until it fits.
+
+``run`` serves the command line (it reads argv, stdin and JSON payloads);
+``run_source`` serves the Python API. Both share every stage after the options
+are settled.
 """
 
 from __future__ import annotations
 
 import base64
 import time
+from collections.abc import Callable, Mapping
 
 from ._version import __version__
 from .config import load_env, mb_to_bytes
@@ -23,7 +28,7 @@ from .prompts import (
     _limit_tokens,
     clean_text,
 )
-from .providers.ollama import call_ollama
+from .providers import ModelReply, ModelRequest, Provider, get_provider
 from .sources import (
     check_detected_format,
     check_source_policy,
@@ -33,27 +38,103 @@ from .sources import (
 )
 
 
-def run(args) -> dict:
-    """Run one alt-text request from start to finish.
+def run(args, *, environ: Mapping[str, str] | None = None) -> dict:
+    """Run one command-line request: read the input, merge options, then generate.
 
-    Stages: read settings from the environment, read the input (argv,
-    ``--url``, or stdin), merge options, resolve the image source (web URL,
-    local file, ``file://`` URL, ``data:`` URL, or raw bytes piped to stdin),
-    apply the security policy and check its declared type, load the bytes,
-    confirm by signature that they are an allowed image format, resize, then
-    generate.
-
-    When ``max_chars`` is set and the first description overshoots, it is fed
-    back for text-only condense passes, up to ``attempts`` model calls in total.
-    With no limit, a reply cut off by the context window is retried with the
-    window doubled. The final text is never truncated, and is plain ASCII
-    unless ``allow_unicode`` is set. Unless ``num_predict``
-    is set explicitly, generation is unlimited, or capped by a token budget
-    derived from ``max_chars`` when one is set.
+    The input comes from argv, ``--url`` or stdin: a source string, a JSON
+    payload, or raw image bytes. See ``_run`` for the stages that follow and the
+    result returned.
 
     Args:
         args: Namespace from ``cli.parse_args``. Options still unset are resolved
             in place by ``options.apply_options``.
+        environ: Environment to read settings from. Defaults to ``os.environ``.
+
+    Returns:
+        The result dict that the CLI prints as JSON. Never raises.
+    """
+    def prepare():
+        env = load_env(environ)
+        stdin_cap = mb_to_bytes(args.max_mb) if args.max_mb else env["max_bytes"]
+        raw_payload = args.url_flag or args.url or read_payload(stdin_cap)
+        if isinstance(raw_payload, bytes):
+            source_raw, opts = raw_payload, {}
+        else:
+            source_raw, opts = parse_input(raw_payload)
+        apply_options(args, opts, env)
+        return source_raw, env
+
+    return _run(args, prepare)
+
+
+def run_source(source: str | bytes, args, *, environ: Mapping[str, str] | None = None,
+               before: Callable[[], None] | None = None) -> dict:
+    """Run one request for a source given directly, with no payload to parse.
+
+    Used by the Python API: ``args`` plays the part of CLI flags (it outranks
+    the environment), and nothing is read from stdin.
+
+    Args:
+        source: A source string (URL, path, ``file://`` or ``data:`` URL) or raw
+            image bytes.
+        args: Namespace with the same attributes ``cli.parse_args`` produces,
+            plus ``api_key``. Resolved in place.
+        environ: Environment to read settings from. Defaults to ``os.environ``;
+            pass ``{}`` to ignore the environment.
+        before: Called first, inside the error handling, so a failure it raises
+            (such as a bad setting) is reported in the result.
+
+    Returns:
+        The result dict described in ``_run``. Never raises.
+    """
+    def prepare():
+        if before:
+            before()
+        env = load_env(environ)
+        apply_options(args, {}, env)
+        return source, env
+
+    return _run(args, prepare)
+
+
+def make_provider(args) -> Provider:
+    """Create the provider selected by a resolved namespace.
+
+    Args:
+        args: A namespace after ``options.apply_options``.
+
+    Returns:
+        A ready ``Provider`` instance.
+    """
+    return get_provider(args.provider)(
+        host=args.host, model=args.model, api_key=args.api_key,
+        timeout=args.timeout, keep_alive=args.keep_alive,
+    )
+
+
+def _run(args, prepare: Callable[[], tuple]) -> dict:
+    """Run one alt-text request from start to finish.
+
+    Stages: ``prepare`` reads settings and options and returns the raw source;
+    then the provider is created, the image source is resolved (web URL, local
+    file, ``file://`` URL, ``data:`` URL, or raw bytes), the security policy and
+    declared type are checked, the bytes are loaded, their signature is checked
+    against the allowed image formats, the image is resized, and the provider
+    generates the description.
+
+    When ``max_chars`` is set and the first description overshoots, it is fed
+    back for text-only condense passes, up to ``attempts`` model calls in total.
+    With no limit, a reply cut off by the context window is retried with the
+    window doubled (providers that can't set the window simply retry). The
+    final text is never truncated, and is plain ASCII unless ``allow_unicode``
+    is set. Unless ``num_predict`` is set explicitly, generation is unlimited,
+    or capped by a token budget derived from ``max_chars`` when one is set.
+
+    Args:
+        args: The namespace ``prepare`` resolves.
+        prepare: Reads settings and options, resolves ``args`` in place, and
+            returns ``(source, env)``: the raw source (string or bytes) and the
+            settings from ``config.load_env``.
 
     Returns:
         The result dict that the CLI prints as JSON. Key fields: ``success``,
@@ -61,8 +142,8 @@ def run(args) -> dict:
         ``error``, ``error_code``, ``source_url`` (final URL or absolute file
         path; ``None`` for ``data:`` URLs and raw bytes), ``source_type``
         (``"url"``, ``"file"``, ``"data"`` or ``"bytes"``; ``None`` if the input
-        couldn't be resolved), ``model``, ``image`` (resize details), ``ollama``
-        (last call's metrics), ``attempts`` (one entry per model call),
+        couldn't be resolved), ``model``, ``image`` (resize details), ``metrics``
+        (the last model call's token counts and timings), ``attempts`` (one entry per model call),
         ``effective_options`` and ``timings_ms`` (``download`` for web URLs or
         ``read`` for other sources, then ``resize``, ``model`` and ``total``).
 
@@ -84,7 +165,7 @@ def run(args) -> dict:
         "model": None,
         "version": __version__,
         "image": {},
-        "ollama": {},
+        "metrics": {},
         "attempts": [],
         "effective_options": {},
         "timings_ms": {},
@@ -92,16 +173,9 @@ def run(args) -> dict:
     started = time.perf_counter()
 
     try:
-        # 1. settings, input and options: environment, JSON token, bare source
-        #    string, raw stdin bytes, CLI flags
-        env = load_env()
-        stdin_cap = mb_to_bytes(args.max_mb) if args.max_mb else env["max_bytes"]
-        raw_payload = args.url_flag or args.url or read_payload(stdin_cap)
-        if isinstance(raw_payload, bytes):
-            source_raw, opts = raw_payload, {}
-        else:
-            source_raw, opts = parse_input(raw_payload)
-        apply_options(args, opts, env)
+        # 1. settings, input and options, then the provider they select
+        source_raw, env = prepare()
+        provider = make_provider(args)
 
         # no explicit token cap: unlimited, or derived from the character budget
         if args.num_predict is not None:
@@ -122,6 +196,7 @@ def run(args) -> dict:
             "fetch_timeout": args.fetch_timeout,
             "max_mb": args.max_mb,
             "keep_alive": args.keep_alive,
+            "provider": args.provider,
             "host": args.host,
             "model": args.model,
             "block_private_urls": args.block_private_urls,
@@ -184,31 +259,21 @@ def run(args) -> dict:
         for attempt in range(1, args.attempts + 1):
             fresh = attempt == 1
             if fresh:
-                raw, metrics = call_ollama(
-                    prompt, image_b64=image_b64, model=args.model, host=args.host,
-                    keep_alive=args.keep_alive, timeout=args.timeout,
-                    num_ctx=num_ctx, num_predict=num_predict,
-                )
+                request = ModelRequest(prompt, image_b64, num_predict, 0.2, num_ctx)
             elif args.max_chars:
                 # text-only rewrite of our own draft - no image, no vision prefill cost
-                raw, metrics = call_ollama(
-                    CONDENSE_TEMPLATE.format(
-                        max_chars=args.max_chars, charset_rule=charset_rule, draft=text
-                    ),
-                    image_b64=None, model=args.model, host=args.host,
-                    keep_alive=args.keep_alive, timeout=args.timeout,
-                    num_ctx=max(2048, num_ctx), num_predict=num_predict, temperature=0.15,
+                condense = CONDENSE_TEMPLATE.format(
+                    max_chars=args.max_chars, charset_rule=charset_rule, draft=text
                 )
+                request = ModelRequest(condense, None, num_predict, 0.15, max(2048, num_ctx))
             else:
                 # no limit set: the only stop can be the context window, so widen it
                 num_ctx *= 2
-                raw, metrics = call_ollama(
-                    prompt, image_b64=image_b64, model=args.model, host=args.host,
-                    keep_alive=args.keep_alive, timeout=args.timeout,
-                    num_ctx=num_ctx, num_predict=num_predict,
-                )
+                request = ModelRequest(prompt, image_b64, num_predict, 0.2, num_ctx)
 
-            candidate = clean_text(raw, allow_unicode=args.allow_unicode)
+            reply = provider.generate(request)
+            metrics = _metrics(reply, request)
+            candidate = clean_text(reply.text, allow_unicode=args.allow_unicode)
             fits = not args.max_chars or len(candidate) <= args.max_chars
             finished = metrics.get("done_reason") != "length"
             metrics.update({
@@ -232,7 +297,7 @@ def run(args) -> dict:
                 break
 
         output["timings_ms"]["model"] = round((time.perf_counter() - model_started) * 1000)
-        output["ollama"] = metrics
+        output["metrics"] = metrics
 
         # 6. return the text exactly as produced - no cap, no cut, no ellipsis
         if not text:
@@ -252,7 +317,7 @@ def run(args) -> dict:
             log(output["warning"])
         elif not output["complete"]:
             output["warning"] = (
-                f"generation ended at the context limit (num_ctx={metrics.get('num_ctx')}); "
+                f"generation ended at the context or token limit (num_ctx={metrics.get('num_ctx')}); "
                 "text is complete as returned but may be shorter than intended"
             )
             log(output["warning"])
@@ -270,3 +335,26 @@ def run(args) -> dict:
 
     output["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000)
     return output
+
+
+def _metrics(reply: ModelReply, request: ModelRequest) -> dict:
+    """Describe one model call in the shape the ``metrics`` and ``attempts`` fields use.
+
+    Args:
+        reply: What the provider returned.
+        request: What was sent.
+
+    Returns:
+        ``done_reason``, ``hit_token_cap``, ``eval_count``,
+        ``prompt_eval_count``, ``total_duration_ms``, ``load_duration_ms`` and
+        ``num_ctx``.
+    """
+    return {
+        "done_reason": reply.done_reason,                  # "stop" = finished naturally
+        "hit_token_cap": reply.done_reason == "length",
+        "eval_count": reply.eval_count,
+        "prompt_eval_count": reply.prompt_eval_count,
+        "total_duration_ms": reply.total_duration_ms,
+        "load_duration_ms": reply.load_duration_ms,
+        "num_ctx": request.num_ctx,
+    }
