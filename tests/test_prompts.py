@@ -81,6 +81,40 @@ def test_clean_text_is_ascii_by_default(raw, expected):
     assert out.isascii()
 
 
+@pytest.mark.parametrize("raw", [
+    "A red bicycle leans on a wall. (124 characters)",
+    "A red bicycle leans on a wall (124 chars).",
+    "A red bicycle leans on a wall. [20 words]",
+    "A red bicycle leans on a wall. (approx. 110 characters, 19 words)",
+    "A red bicycle leans on a wall. - 98 characters",
+    "A red bicycle leans on a wall \u2014 98 characters",
+    "A red bicycle leans on a wall.\nCharacter count: 120",
+    "A red bicycle leans on a wall. Characters: 99",
+    "A red bicycle leans on a wall. 98 characters.",
+])
+def test_clean_text_strips_length_notes(raw):
+    """A length note the model appends after the description is removed."""
+    assert clean_text(raw) == "A red bicycle leans on a wall."
+
+
+@pytest.mark.parametrize("text", [
+    "A sign reading Open 24 hours.",
+    "A plate with 3 cookies (2 chocolate).",
+    "A crossword with 12 letters filled in.",
+    "A word cloud of 50 words.",
+    "Scrabble tiles spell a 7 letter word.",
+])
+def test_clean_text_keeps_numbers_in_the_description(text):
+    """Numbers that belong to the description itself are left alone."""
+    assert clean_text(text) == text
+
+
+def test_prompts_forbid_length_notes():
+    """Both prompts tell the model not to state the count or add notes."""
+    for template in (PROMPT_TEMPLATE, CONDENSE_TEMPLATE):
+        assert "Do not state the character or word count" in template
+
+
 def test_to_ascii_never_leaks_non_ascii():
     """Every non-ASCII character below the surrogates, plus emoji planes, comes out as ASCII."""
     text = "".join(map(chr, [*range(0x80, 0xD800), *range(0x1F000, 0x1FB00)]))

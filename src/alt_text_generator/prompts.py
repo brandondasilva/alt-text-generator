@@ -25,6 +25,10 @@ Attributes:
     SPACE_BEFORE_PUNCT_RE: Matches whitespace left before punctuation, e.g. after
         an emoji at the end of a sentence was removed.
     ELLIPSIS_RE: Matches trailing "..." or "…" runs.
+    COUNT_NOTE_RE: Matches a length note a model appends after the description,
+        such as "(124 characters)", "[118 chars]", "- 98 characters" or
+        "Character count: 120". Only a note at the very end matches, and only
+        one naming characters, chars, letters or words.
 """
 
 from __future__ import annotations
@@ -92,6 +96,7 @@ Describe this image in plain, descriptive language following these rules:
 - Never use emoji or emoticons, even if the image contains them; describe them in words if they matter.
 {charset_rule}
 - No hashtags, markdown, or trailing commentary, and do not wrap the description in quotation marks.
+- Do not state the character or word count, and do not add notes or commentary about the description.
 - Do not invent names, locations, brands, or identities you cannot actually see.
 {extra}
 Return only the description, nothing else."""
@@ -107,6 +112,7 @@ Rules:
 - Keep the most important visible details: main subject, action, setting, and the kind of image if the draft names it (e.g. screenshot, chart).
 - Plain descriptive language. No framing like "Image of", no hashtags, no quotes.
 - Never use emoji or emoticons.
+- Do not state the character or word count, and do not add notes or commentary about the description.
 {charset_rule}
 - Do not add facts that are not in the draft.
 Return only the rewritten description, nothing else."""
@@ -183,13 +189,27 @@ def _charset_rule(allow_unicode: bool) -> str:
     return "" if allow_unicode else ASCII_RULE
 ELLIPSIS_RE = re.compile(r"(?:\s*(?:\.{3,}|\u2026))+$")
 
+_UNIT = r"(?:characters?|chars?|letters?|words?)"
+_COUNT = (r"(?:about\s+|approx(?:\.|imately)?\s+|~\s*)?\d+\s*" + _UNIT
+          + r"(?:\s+(?:long|total|used|including\s+spaces))?")
+COUNT_NOTE_RE = re.compile(
+    r"\s*(?:"
+    rf"[(\[]\s*{_COUNT}(?:\s*[,;/]\s*{_COUNT})*\s*[)\]]"                 # (124 characters), [20 words]
+    rf"|\(?\s*(?:total\s+)?{_UNIT}(?:\s+count)?\s*[:=]\s*\d+\s*\)?"      # Character count: 120
+    rf"|[-\u2013\u2014|]\s*{_COUNT}"                                       # - 98 characters
+    rf"|(?<=[.!?])\s*{_COUNT}"                                              # A dog runs. 98 characters.
+    r")\s*[.!?]?\s*$",
+    re.I,
+)
+
 
 def clean_text(text: str, *, allow_unicode: bool = False) -> str:
     """Tidy a raw model reply into publishable alt text.
 
     Removes reasoning blocks, emoji (the prompt forbids them, but small models
     don't always comply), markdown symbols, curly quotes, a leading
-    "Alt text:" style label, wrapping quotes and a trailing ellipsis, collapses
+    "Alt text:" style label, a trailing length note such as "(124 characters)",
+    wrapping quotes and a trailing ellipsis, collapses
     whitespace, and adds a final period if the text doesn't end with ``.``,
     ``!`` or ``?``. Unless ``allow_unicode`` is set, the result is converted to
     plain ASCII with ``to_ascii``, because not every place alt text ends up
@@ -212,6 +232,7 @@ def clean_text(text: str, *, allow_unicode: bool = False) -> str:
     text = " ".join(text.replace("\u201c", '"').replace("\u201d", '"').split())
     text = SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     text = PREFIX_RE.sub("", text).strip()
+    text = COUNT_NOTE_RE.sub("", text).strip()
     text = ELLIPSIS_RE.sub("", text).strip().strip('"\'').strip()
     if text and text[-1] not in ".!?":
         text += "."          # never leave a description ending mid-sentence

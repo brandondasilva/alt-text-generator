@@ -560,3 +560,12 @@ def test_per_target_condense_uses_its_own_limit(server):
     out = run(server, "/photo.jpg", "--target", "both", "--max-chars-web", "40", "--max-chars-social", "60")
     assert "60 characters or fewer" in server.ollama_requests[2]["prompt"]
     assert out["variants"]["social"]["alt_text"] == "A grinning dog in a party hat."
+
+
+def test_length_note_does_not_break_the_limit(server):
+    """A "(124 characters)" note is removed before the length check, so no condense pass is needed."""
+    text = "A red rectangle on a plain white background."
+    server.ollama_replies = [reply(f"{text} ({len(text)} characters)")]
+    out = run(server, "/photo.jpg", "--max-chars", str(len(text)))
+    assert (out["alt_text"], out["over_limit"]) == (text, False)
+    assert [a["kind"] for a in out["attempts"]] == ["generate"]
