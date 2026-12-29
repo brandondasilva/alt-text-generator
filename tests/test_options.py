@@ -148,6 +148,14 @@ class TestApplyOptions:
         with pytest.raises(ImageError, match="allow_unicode must be a boolean"):
             resolved([], {"allow_unicode": "sometimes"})
 
+    def test_target(self):
+        """The target defaults to web and accepts any case from the payload; bad values are refused."""
+        assert resolved([], {}).target == "web"
+        assert resolved([], {"target": " BOTH "}).target == "both"
+        assert resolved(["--target", "social"], {"target": "both"}).target == "social"
+        with pytest.raises(ImageError, match="target must be one of web, social, both"):
+            resolved([], {"target": "print"})
+
     def test_payload_dry_run(self):
         """Only a literal ``true`` in the payload turns on dry run."""
         assert resolved([], {"dry_run": True}).dry_run is True

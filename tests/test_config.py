@@ -20,7 +20,7 @@ class TestLoadEnv:
     def test_defaults(self):
         """An empty environment gives the built-in defaults."""
         env = load_env({})
-        for key in ("provider", "host", "model", "api_key", "keep_alive", "num_ctx", "num_predict",
+        for key in ("provider", "target", "host", "model", "api_key", "keep_alive", "num_ctx", "num_predict",
                     "max_chars", "attempts",
                     "timeout", "fetch_timeout", "max_mb", "max_edge", "block_private_urls",
                     "block_local_files", "exit_zero", "allow_unicode"):
@@ -57,7 +57,7 @@ class TestLoadEnv:
 
     @pytest.mark.parametrize("name, value", [
         ("ALT_TIMEOUT", "abc"), ("ALT_NUM_CTX", "8k"), ("ALT_NUM_PREDICT", "1.5"),
-        ("ALT_BLOCK_LOCAL_FILES", "maybe"), ("ALT_HOST", "ftp://x"),
+        ("ALT_BLOCK_LOCAL_FILES", "maybe"), ("ALT_HOST", "ftp://x"), ("ALT_TARGET", "print"),
     ])
     def test_bad_values_are_invalid_config(self, name, value):
         """A malformed value names its variable instead of crashing."""

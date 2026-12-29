@@ -12,9 +12,11 @@ from conftest import chat_reply, make_image
 
 OUTPUT_KEYS = {
     "success", "alt_text", "char_count", "max_chars", "over_limit", "complete", "warning",
-    "error", "error_code", "source_url", "source_type", "model", "version", "image", "metrics", "attempts",
-    "effective_options", "timings_ms",
+    "error", "error_code", "source_url", "source_type", "model", "version", "variants", "image", "metrics",
+    "attempts", "effective_options", "timings_ms",
 }
+
+ATTEMPT_KEYS = {"target", "attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms"}
 
 
 def reply(text, done_reason="stop", **extra):
@@ -43,13 +45,12 @@ def test_output_shape_is_stable(server):
     out = run(server, "/photo.jpg")
     assert set(out) == OUTPUT_KEYS
     assert set(out["effective_options"]) == {
-        "max_chars", "context", "attempts", "max_edge", "num_ctx", "num_predict",
+        "target", "max_chars", "context", "attempts", "max_edge", "num_ctx", "num_predict",
         "timeout", "fetch_timeout", "max_mb", "keep_alive", "provider", "host", "model",
         "block_private_urls", "block_local_files", "allow_unicode", "dry_run",
     }
-    assert set(out["attempts"][0]) == {
-        "attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms",
-    }
+    assert set(out["attempts"][0]) == ATTEMPT_KEYS
+    assert set(out["variants"]["web"]) == {"alt_text", "char_count", "over_limit", "complete", "warning"}
     assert out["version"] == __version__
 
 
@@ -75,7 +76,10 @@ def test_success(server):
     assert req["stream"] is False and req["think"] is False
     assert req["options"]["num_predict"] == -1
     assert base64.b64decode(req["images"][0])[:3] == b"\xff\xd8\xff"
-    assert "two or three complete sentences" in req["prompt"]
+    assert "one or two concise, complete sentences" in req["prompt"]    # the web preset
+    assert out["effective_options"]["target"] == "web"
+    assert out["variants"] == {"web": {"alt_text": out["alt_text"], "char_count": out["char_count"],
+                                       "over_limit": False, "complete": True, "warning": None}}
 
 
 def test_context_hint_in_prompt(server):
@@ -424,9 +428,7 @@ def test_openai_provider(server, monkeypatch):
         True, "A red rectangle on a plain background.", "vision-1")
     assert out["effective_options"]["provider"] == "openai"
     assert out["metrics"]["eval_count"] == 10
-    assert set(out["attempts"][0]) == {
-        "attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms",
-    }
+    assert set(out["attempts"][0]) == ATTEMPT_KEYS
     assert "sk-env" not in json.dumps(out)
     assert server.openai_headers[0]["Authorization"] == "Bearer sk-env"
     assert server.ollama_requests == []
@@ -449,3 +451,69 @@ def test_provider_config_checked_before_download(server):
     out = main([server.url("/missing.jpg"), "--provider", "openai"])
     assert out["error_code"] == "invalid_config"
     assert out["source_type"] is None
+
+
+# ------------------------------------------------------------------ targets -----
+
+def test_social_target(server):
+    """``--target social`` uses the social preset and reports its variant."""
+    server.ollama_replies = [reply("A dog in a party hat grins at the camera.")]
+    out = run(server, "/photo.jpg", "--target", "social")
+    assert "on social media" in server.ollama_requests[0]["prompt"]
+    assert list(out["variants"]) == ["social"]
+    assert out["alt_text"] == out["variants"]["social"]["alt_text"]
+    assert out["attempts"][0]["target"] == "social"
+
+
+def test_both_targets(server):
+    """``both`` makes one description per target, web first, each from the image."""
+    server.ollama_replies = [reply("A dog in a hat."), reply("A grinning dog wears a paper party hat.")]
+    out = run(server, "/photo.jpg", "--target", "both")
+    assert out["success"] is True
+    assert {t: v["alt_text"] for t, v in out["variants"].items()} == {
+        "web": "A dog in a hat.", "social": "A grinning dog wears a paper party hat."}
+    assert out["alt_text"] == "A dog in a hat."                        # the headline is web
+    web, social = server.ollama_requests
+    assert "on a web page" in web["prompt"] and "on social media" in social["prompt"]
+    assert "images" in web and "images" in social
+    assert [a["target"] for a in out["attempts"]] == ["web", "social"]
+    assert out["metrics"]["eval_count"] == 10
+
+
+def test_both_targets_condense_separately(server):
+    """Each target gets its own attempts budget, and warnings name their target."""
+    long = "A very long description that never fits the budget at all, no matter what."
+    server.ollama_replies = [reply("Short."), reply(long), reply(long)]
+    out = run(server, "/photo.jpg", "--target", "both", "--max-chars", "20", "--attempts", "2")
+    assert [(a["target"], a["kind"]) for a in out["attempts"]] == [
+        ("web", "generate"), ("social", "generate"), ("social", "condense")]
+    assert out["variants"]["web"]["over_limit"] is False
+    assert out["variants"]["social"]["over_limit"] is True
+    assert out["over_limit"] is False                                  # the headline (web) fits
+    assert out["warning"].startswith("social: model did not fit the 20-char budget after 2 attempt(s)")
+
+
+def test_both_targets_fail_together(server):
+    """If either target gets no usable text, the request fails and names the target."""
+    server.ollama_replies = [reply("A dog."), reply("")]
+    out = run(server, "/photo.jpg", "--target", "both", "--attempts", "1")
+    assert (out["success"], out["error_code"]) == (False, "empty_response")
+    assert "social" in out["error"]
+    assert "model" in out["timings_ms"]
+
+
+@pytest.mark.parametrize("how", ["payload", "env"])
+def test_target_from_payload_and_env(server, monkeypatch, how):
+    """The target can come from the payload or ``ALT_TARGET``."""
+    server.ollama_replies = [reply("A dog.")]
+    if how == "payload":
+        out = main([f'{{"url": "{server.url("/photo.jpg")}", "target": "Social"}}', "--host", server.base])
+    else:
+        monkeypatch.setenv("ALT_TARGET", "social")
+        out = run(server, "/photo.jpg")
+    assert list(out["variants"]) == ["social"]
+
+
+def test_dry_run_has_no_variants(server):
+    """A dry run calls no model, so there are no variants."""
+    assert run(server, "/photo.jpg", "--dry-run", "--target", "both")["variants"] == {}

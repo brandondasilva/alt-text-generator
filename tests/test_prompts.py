@@ -6,10 +6,13 @@ from alt_text_generator.prompts import (
     ASCII_RULE,
     CONDENSE_TEMPLATE,
     PROMPT_TEMPLATE,
+    TARGETS,
     _charset_rule,
     _length_rule,
     _limit_tokens,
+    build_prompt,
     clean_text,
+    targets_for,
     to_ascii,
 )
 
@@ -90,10 +93,12 @@ def test_clean_text_never_shortens_body():
     assert clean_text(body) == body.strip() + "."
 
 
-def test_prompt_is_not_photo_specific():
-    """The prompt covers screenshots, charts and other graphics, not just photos."""
-    assert "for an image" in PROMPT_TEMPLATE
-    assert "not a photograph" in PROMPT_TEMPLATE
+@pytest.mark.parametrize("target", TARGETS)
+def test_prompt_is_not_photo_specific(target):
+    """Every target's prompt covers screenshots, charts and other graphics, not just photos."""
+    prompt = build_prompt(target, max_chars=0, allow_unicode=False)
+    assert "alt text for an image" in prompt
+    assert "not a photograph" in prompt
 
 
 def test_prompts_forbid_emoji():
@@ -110,9 +115,36 @@ def test_charset_rule():
 
 
 def test_length_rule():
-    """The prompt asks for a character budget, or 2–3 sentences with no limit."""
-    assert "125 characters or fewer" in _length_rule(125)
-    assert "two or three complete sentences" in _length_rule(0)
+    """A budget is the same for every target; with no limit each target has its own length."""
+    assert "125 characters or fewer" in _length_rule(125, "web")
+    assert _length_rule(125, "web") == _length_rule(125, "social")
+    assert "one or two concise" in _length_rule(0, "web")
+    assert "two to four complete sentences" in _length_rule(0, "social")
+
+
+def test_targets_for():
+    """``both`` expands to web then social; a single target to itself."""
+    assert targets_for("both") == ["web", "social"]
+    assert targets_for("social") == ["social"]
+
+
+def test_build_prompt_presets():
+    """Each preset brings its own audience and focus, and the shared rules stay in both."""
+    web = build_prompt("web", max_chars=0, allow_unicode=False)
+    social = build_prompt("social", max_chars=0, allow_unicode=False)
+    assert "on a web page" in web and "Leave out decorative detail" in web
+    assert "on social media" in social and "Transcribe any legible text in full" in social
+    for prompt in (web, social):
+        assert "Never use emoji" in prompt and "plain ASCII" in prompt
+        assert "{" not in prompt                                     # every placeholder filled
+
+
+def test_build_prompt_options():
+    """The budget, the context hint and the charset rule are filled in for any target."""
+    prompt = build_prompt("social", max_chars=200, allow_unicode=True, context=" a gig ")
+    assert "200 characters or fewer" in prompt and "two to four" not in prompt
+    assert "- Context hint: a gig." in prompt
+    assert "plain ASCII" not in prompt
 
 
 @pytest.mark.parametrize("chars, tokens", [(0, 48), (60, 48), (125, 57), (300, 116)])

@@ -93,6 +93,7 @@ def test_raise_on_error(tmp_path):
 
 @pytest.mark.parametrize("field, value", [
     ("max_chars", "lots"), ("max_chars", True), ("timeout", [1]), ("context", 5), ("provider", ""),
+    ("target", "print"),
 ])
 def test_bad_setting_is_invalid_config(photo, field, value):
     """A setting of the wrong type is reported as ``invalid_config`` naming it."""
@@ -113,6 +114,15 @@ def test_programming_errors_raise(photo):
         generate_alt_text(photo, max_chars_typo=5)
     with pytest.raises(TypeError, match="source must be"):
         generate_alt_text(12345)
+
+
+def test_target_setting(server, photo):
+    """``target="both"`` returns a web and a social variant."""
+    server.ollama_replies = [{"response": "A square.", "done_reason": "stop"},
+                             {"response": "A bright red square.", "done_reason": "stop"}]
+    result = generate_alt_text(photo, ollama(server, target="both"))
+    assert list(result["variants"]) == ["web", "social"]
+    assert result["variants"]["social"]["alt_text"] == "A bright red square."
 
 
 def test_api_key_hidden_from_settings_repr():
