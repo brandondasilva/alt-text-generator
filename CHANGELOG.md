@@ -8,7 +8,7 @@ may include breaking changes; they are always listed under **Changed** or
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-28
+## [0.1.0] - 2026-12-29
 
 The first packaged release. Earlier versions were a single script,
 `alt_text_generator.py`; the notes below say what changed for its users.

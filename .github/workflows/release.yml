@@ -27,7 +27,7 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          version=$(python -c "import re, pathlib; print(re.search(r'\"(.+?)\"', pathlib.Path('src/alt_text_generator/_version.py').read_text()).group(1))")
+          version=$(python -c "import re, pathlib; print(re.search(r'__version__ = \"(.+?)\"', pathlib.Path('src/alt_text_generator/_version.py').read_text()).group(1))")
           if [ "$TAG" != "v$version" ]; then
             echo "Release tag $TAG does not match package version v$version" >&2
             exit 1
