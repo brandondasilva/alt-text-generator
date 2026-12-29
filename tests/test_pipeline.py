@@ -569,3 +569,14 @@ def test_length_note_does_not_break_the_limit(server):
     out = run(server, "/photo.jpg", "--max-chars", str(len(text)))
     assert (out["alt_text"], out["over_limit"]) == (text, False)
     assert [a["kind"] for a in out["attempts"]] == ["generate"]
+
+
+def test_self_talk_is_removed_before_the_length_check(server):
+    """Commentary after the description is cut, then the description is condensed to fit as usual."""
+    draft = "A framed photo of snowy mountains over a calm lake hangs on a gray wall beside a clock."
+    server.ollama_replies = [reply(f"{draft} ({len(draft) - 30} characters exactly) Wait, let me recount."),
+                             reply("A framed mountain lake photo hangs on a gray wall.")]
+    out = run(server, "/photo.jpg", "--max-chars", "60")
+    assert out["alt_text"] == "A framed mountain lake photo hangs on a gray wall."
+    assert draft in server.ollama_requests[1]["prompt"]                # the clean draft is condensed
+    assert "Wait" not in server.ollama_requests[1]["prompt"]

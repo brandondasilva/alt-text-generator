@@ -29,6 +29,15 @@ Attributes:
         such as "(124 characters)", "[118 chars]", "- 98 characters" or
         "Character count: 120". Only a note at the very end matches, and only
         one naming characters, chars, letters or words.
+    COUNT_NOTE_CUT_RE: Matches a bracketed length note anywhere, or a
+        "Character count: 120" style note after a sentence. Everything from the
+        note on is dropped, because a model that stops to state its count goes
+        on to comment on it.
+    SELF_TALK_RE: Matches a model thinking out loud after the description, from
+        the first such sentence to the end: sentences starting "Wait", "Hmm",
+        "Let me", "Note:", "Double-check", or "I need to" / "Let's" followed by
+        a checking verb such as "recount" or "shorten". Only sentences after a
+        complete one match, so a reply is never emptied.
 """
 
 from __future__ import annotations
@@ -190,8 +199,8 @@ def _charset_rule(allow_unicode: bool) -> str:
 ELLIPSIS_RE = re.compile(r"(?:\s*(?:\.{3,}|\u2026))+$")
 
 _UNIT = r"(?:characters?|chars?|letters?|words?)"
-_COUNT = (r"(?:about\s+|approx(?:\.|imately)?\s+|~\s*)?\d+\s*" + _UNIT
-          + r"(?:\s+(?:long|total|used|including\s+spaces))?")
+_COUNT = (r"(?:about\s+|approx(?:\.|imately)?\s+|exactly\s+|~\s*)?\d+\s*" + _UNIT
+          + r"(?:\s+(?:long|total|used|exactly|or\s+(?:fewer|less)|including\s+spaces))?")
 COUNT_NOTE_RE = re.compile(
     r"\s*(?:"
     rf"[(\[]\s*{_COUNT}(?:\s*[,;/]\s*{_COUNT})*\s*[)\]]"                 # (124 characters), [20 words]
@@ -201,6 +210,22 @@ COUNT_NOTE_RE = re.compile(
     r")\s*[.!?]?\s*$",
     re.I,
 )
+COUNT_NOTE_CUT_RE = re.compile(
+    rf"\s*[(\[]\s*{_COUNT}(?:\s*[,;/]\s*{_COUNT})*\s*[)\]]"               # (125 characters exactly) ...
+    rf"|(?<=[.!?])\s*(?:total\s+)?{_UNIT}(?:\s+count)?\s*[:=]\s*\d+",      # ... Character count: 120 ...
+    re.I,
+)
+_CHECK_VERBS = (r"(?:re-?count|count|check|double-check|verify|ensure|make\s+sure|see|confirm|"
+                r"shorten|trim|cut|revise|rewrite|adjust|fix|stay|keep|try)")
+SELF_TALK_RE = re.compile(
+    r"(?<=[.!?])\s+(?:"
+    r"wait\b|hmm*\b|let\s+me\b|let\s+us\b"
+    rf"|let'?s\s+{_CHECK_VERBS}\b|i\s+(?:need|have|want|should|must|will|'ll)\s+(?:to\s+)?{_CHECK_VERBS}\b"
+    r"|i'll\s+" + _CHECK_VERBS + r"\b|double[\s-]check|re-?count|checking\b|counting\b"
+    r"|note\s*:|(?:character|char|word)\s+count\b"
+    r").*$",
+    re.I,
+)
 
 
 def clean_text(text: str, *, allow_unicode: bool = False) -> str:
@@ -208,13 +233,14 @@ def clean_text(text: str, *, allow_unicode: bool = False) -> str:
 
     Removes reasoning blocks, emoji (the prompt forbids them, but small models
     don't always comply), markdown symbols, curly quotes, a leading
-    "Alt text:" style label, a trailing length note such as "(124 characters)",
-    wrapping quotes and a trailing ellipsis, collapses
-    whitespace, and adds a final period if the text doesn't end with ``.``,
-    ``!`` or ``?``. Unless ``allow_unicode`` is set, the result is converted to
-    plain ASCII with ``to_ascii``, because not every place alt text ends up
-    handles other characters. This is presentation only: the description
-    itself is never shortened.
+    "Alt text:" style label, a length note such as "(124 characters)" and any
+    self-talk that follows the description ("Wait, let me recount..."),
+    wrapping quotes and a trailing ellipsis, collapses whitespace, and adds a
+    final period if the text doesn't end with ``.``, ``!`` or ``?``. Unless
+    ``allow_unicode`` is set, the result is converted to plain ASCII with
+    ``to_ascii``, because not every place alt text ends up handles other
+    characters. Only text that isn't part of the description is removed: the
+    description itself is never shortened.
 
     Args:
         text: The raw model output. May be ``None``.
@@ -232,6 +258,10 @@ def clean_text(text: str, *, allow_unicode: bool = False) -> str:
     text = " ".join(text.replace("\u201c", '"').replace("\u201d", '"').split())
     text = SPACE_BEFORE_PUNCT_RE.sub(r"\1", text)
     text = PREFIX_RE.sub("", text).strip()
+    cut = COUNT_NOTE_CUT_RE.search(text)
+    if cut and cut.start() > 0:
+        text = text[:cut.start()].strip()       # the note and the commentary after it
+    text = SELF_TALK_RE.sub("", text).strip()
     text = COUNT_NOTE_RE.sub("", text).strip()
     text = ELLIPSIS_RE.sub("", text).strip().strip('"\'').strip()
     if text and text[-1] not in ".!?":

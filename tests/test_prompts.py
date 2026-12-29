@@ -97,6 +97,46 @@ def test_clean_text_strips_length_notes(raw):
     assert clean_text(raw) == "A red bicycle leans on a wall."
 
 
+QWEN_REPLY = ("A framed landscape photo shows snow-capped mountains reflected in a calm lake with evergreen "
+              "trees on a gray wall beside other frames and a clock at seven o'clock. "
+              "(125 characters exactly) Wait, let me recount that carefully "
+              "to ensure it is strictly under 12.")
+
+
+def test_clean_text_cuts_at_a_mid_text_length_note():
+    """A real qwen3.5:4b reply: the note and the self-talk after it are both removed."""
+    assert clean_text(QWEN_REPLY) == QWEN_REPLY.split(" (125")[0]
+
+
+@pytest.mark.parametrize("raw", [
+    "A dog runs on a beach. (exactly 22 characters) That should fit.",
+    "A dog runs on a beach. Character count: 22. Good.",
+    "A dog runs on a beach. Wait, that is too long.",
+    "A dog runs on a beach. Hmm, let me shorten it.",
+    "A dog runs on a beach. Let me count: 22 characters.",
+    "A dog runs on a beach. Let's recount to be safe.",
+    "A dog runs on a beach. I need to make sure it fits.",
+    "A dog runs on a beach. I'll trim it a little.",
+    "A dog runs on a beach. Double-check: it fits.",
+    "A dog runs on a beach. Note: the dog's face is hidden.",
+])
+def test_clean_text_strips_self_talk(raw):
+    """A model thinking out loud after the description is cut off, from the first such sentence."""
+    assert clean_text(raw) == "A dog runs on a beach."
+
+
+@pytest.mark.parametrize("text", [
+    "Wait for the bus sign stands by a road.",
+    "A meme shows a cat. Let's go is written below.",
+    "A poster reads Let me in.",
+    "A runner stops. I need coffee, says the sign.",
+    "Hmm is written in chalk on a board.",
+])
+def test_clean_text_keeps_description_that_looks_like_self_talk(text):
+    """Only self-talk after a complete sentence goes, and "Let's" or "I need" only before a checking verb."""
+    assert clean_text(text) == text
+
+
 @pytest.mark.parametrize("text", [
     "A sign reading Open 24 hours.",
     "A plate with 3 cookies (2 chocolate).",
