@@ -9,6 +9,7 @@ from alt_text_generator.cli import parse_args
 from alt_text_generator.config import DEFAULTS, load_env
 from alt_text_generator.errors import ImageError
 from alt_text_generator.options import STDIN_SLACK_BYTES, apply_options, parse_input, read_payload
+from alt_text_generator.providers import OllamaProvider
 from conftest import make_image
 
 
@@ -73,7 +74,9 @@ class TestApplyOptions:
         assert a.max_chars == 0
         assert a.context == ""
         assert a.num_predict is None                  # derived later from max_chars
-        assert (a.attempts, a.model, a.host) == (DEFAULTS["attempts"], DEFAULTS["model"], DEFAULTS["host"])
+        assert (a.provider, a.model, a.host, a.api_key) == (
+            "ollama", OllamaProvider.default_model, OllamaProvider.default_host, None)
+        assert a.attempts == DEFAULTS["attempts"]
         assert (a.max_mb, a.max_bytes) == (25.0, 25 * 1024 * 1024)
         assert (a.block_private_urls, a.block_local_files, a.dry_run) == (False, False, False)
         assert a.allow_unicode is False                # output is ASCII-only by default
@@ -130,7 +133,7 @@ class TestApplyOptions:
     def test_empty_and_none_payload_values_ignored(self):
         """Empty strings and ``None`` in the payload count as not set."""
         a = resolved([], {"model": "", "attempts": None})
-        assert a.model == DEFAULTS["model"]
+        assert a.model == OllamaProvider.default_model
         assert a.attempts == DEFAULTS["attempts"]
 
     @pytest.mark.parametrize("value, expected", [
@@ -169,6 +172,81 @@ class TestApplyOptions:
             resolved(["--block-private-urls"], {"host": "http://10.0.0.5:11434"})
         assert e.value.code == "blocked"
         assert resolved(["--block-private-urls", "--host", "h:1"], {}).host == "http://h:1"
+
+
+class TestResolveConnection:
+    """Provider, host, model and API key: flags and payload, then ``ALT_*``, then the provider's own."""
+
+    def test_ollama_reads_its_own_variables(self):
+        """``OLLAMA_HOST`` and ``OLLAMA_MODEL`` still work, with Ollama's default port."""
+        a = resolved([], {}, {"OLLAMA_HOST": "gpu-box", "OLLAMA_MODEL": "llava"})
+        assert (a.provider, a.host, a.model) == ("ollama", "http://gpu-box:11434", "llava")
+
+    def test_alt_variables_beat_provider_variables(self):
+        """``ALT_HOST`` and ``ALT_MODEL`` win over ``OLLAMA_HOST`` and ``OLLAMA_MODEL``."""
+        a = resolved([], {}, {"ALT_HOST": "a-box", "OLLAMA_HOST": "o-box",
+                              "ALT_MODEL": "a", "OLLAMA_MODEL": "o"})
+        assert (a.host, a.model) == ("http://a-box:11434", "a")
+
+    def test_openai_defaults_and_variables(self):
+        """OpenAI reads ``OPENAI_BASE_URL`` and ``OPENAI_API_KEY``, and ignores Ollama's variables."""
+        env = {"ALT_PROVIDER": "openai", "ALT_MODEL": "vision-1", "OLLAMA_HOST": "o-box"}
+        a = resolved([], {}, env)
+        assert (a.provider, a.host, a.api_key) == ("openai", "https://api.openai.com/v1", None)
+        a = resolved([], {}, env | {"OPENAI_BASE_URL": "localhost:1234/v1", "OPENAI_API_KEY": "sk-o"})
+        assert (a.host, a.api_key) == ("http://localhost:1234/v1", "sk-o")   # no port added
+
+    def test_alt_api_key_wins(self):
+        """``ALT_API_KEY`` is used before the provider's own key variable."""
+        env = {"ALT_PROVIDER": "openai", "ALT_MODEL": "m", "ALT_API_KEY": "sk-a", "OPENAI_API_KEY": "sk-o"}
+        assert resolved([], {}, env).api_key == "sk-a"
+
+    def test_flag_and_payload_choose_provider(self):
+        """``--provider`` beats the payload, which beats ``ALT_PROVIDER``."""
+        env = {"ALT_PROVIDER": "ollama", "ALT_MODEL": "m"}
+        assert resolved([], {"provider": "OpenAI"}, env).provider == "openai"
+        assert resolved(["--provider", "ollama"], {"provider": "openai"}, env).provider == "ollama"
+
+    def test_model_required_without_default(self):
+        """A provider with no default model needs one set explicitly."""
+        with pytest.raises(ImageError, match="no default model.*ALT_MODEL") as e:
+            resolved(["--provider", "openai"], {})
+        assert e.value.code == "invalid_config"
+
+    @pytest.mark.parametrize("how", ["flag", "env", "payload"])
+    def test_unknown_provider(self, how):
+        """An unknown provider is ``invalid_config``, wherever it was set."""
+        argv, opts, env = {"flag": (["--provider", "nope"], {}, {}),
+                           "env": ([], {}, {"ALT_PROVIDER": "nope"}),
+                           "payload": ([], {"provider": "nope"}, {})}[how]
+        with pytest.raises(ImageError, match="unknown provider") as e:
+            resolved(argv, opts, env)
+        assert e.value.code == "invalid_config"
+
+    def test_bad_provider_host_variable_names_it(self):
+        """A malformed ``OLLAMA_HOST`` is reported under its own name."""
+        with pytest.raises(ImageError, match="OLLAMA_HOST") as e:
+            resolved([], {}, {"OLLAMA_HOST": "ftp://x"})
+        assert e.value.code == "invalid_config"
+
+    @pytest.mark.parametrize("key, value", [("host", "http://evil.test"), ("provider", "openai")])
+    def test_payload_cannot_redirect_api_key(self, key, value):
+        """With an API key configured, the payload may not choose where requests go."""
+        env = {"ALT_API_KEY": "sk-a", "ALT_MODEL": "m"}
+        with pytest.raises(ImageError, match=f"may not set {key} while an API key") as e:
+            resolved([], {key: value}, env)
+        assert e.value.code == "blocked"
+        assert resolved(["--host", "http://ok.test"], {}, env).api_key == "sk-a"   # flags are trusted
+
+    def test_payload_cannot_set_provider_while_blocking(self):
+        """With private URLs blocked, ``provider`` is locked like ``host``."""
+        with pytest.raises(ImageError, match="may not set 'provider'") as e:
+            resolved(["--block-private-urls"], {"provider": "openai"})
+        assert e.value.code == "blocked"
+
+    def test_payload_cannot_supply_api_key(self):
+        """An ``api_key`` in the payload is ignored."""
+        assert resolved([], {"api_key": "sk-payload"}).api_key is None
 
 
 class FakeStdin:

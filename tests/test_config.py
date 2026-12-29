@@ -20,22 +20,27 @@ class TestLoadEnv:
     def test_defaults(self):
         """An empty environment gives the built-in defaults."""
         env = load_env({})
-        for key in ("host", "model", "keep_alive", "num_ctx", "num_predict", "max_chars", "attempts",
+        for key in ("provider", "host", "model", "api_key", "keep_alive", "num_ctx", "num_predict",
+                    "max_chars", "attempts",
                     "timeout", "fetch_timeout", "max_mb", "max_edge", "block_private_urls",
                     "block_local_files", "exit_zero", "allow_unicode"):
             assert env[key] == DEFAULTS[key], key
         assert env["max_bytes"] == 25 * 1024 * 1024
         assert env["max_edge"] == 1024                 # it was 1028, a typo
         assert BASE_ALLOWED_EXT <= env["allowed_ext"]
+        assert env["provider"] == "ollama"
+        assert env["host"] is None and env["model"] is None    # the provider fills these in
 
     def test_values_parsed(self):
-        """Numbers, booleans, lists and the host are all parsed."""
+        """Numbers, booleans, lists and names are parsed; the host is checked but kept as written."""
         env = load_env({
-            "OLLAMA_HOST": "box:9000", "ALT_NUM_CTX": "4096", "ALT_TIMEOUT": "12.5",
+            "ALT_PROVIDER": " OpenAI ", "ALT_HOST": "box:9000", "ALT_MODEL": "m", "ALT_API_KEY": "k",
+            "ALT_NUM_CTX": "4096", "ALT_TIMEOUT": "12.5",
             "ALT_MAX_MB": "1.5", "ALT_ALLOWED_EXT": "jpg,.PNG", "ALT_BLOCK_PRIVATE_URLS": "on",
             "ALT_NUM_PREDICT": "-7", "ALT_EXIT_ZERO": "TRUE",
         })
-        assert env["host"] == "http://box:9000"
+        assert (env["provider"], env["host"]) == ("openai", "box:9000")
+        assert (env["model"], env["api_key"]) == ("m", "k")
         assert (env["num_ctx"], env["timeout"], env["num_predict"]) == (4096, 12.5, -1)
         assert env["max_bytes"] == int(1.5 * 1024 * 1024)
         assert env["allowed_ext"] == {"jpg", "png"}
@@ -52,7 +57,7 @@ class TestLoadEnv:
 
     @pytest.mark.parametrize("name, value", [
         ("ALT_TIMEOUT", "abc"), ("ALT_NUM_CTX", "8k"), ("ALT_NUM_PREDICT", "1.5"),
-        ("ALT_BLOCK_LOCAL_FILES", "maybe"), ("OLLAMA_HOST", "ftp://x"),
+        ("ALT_BLOCK_LOCAL_FILES", "maybe"), ("ALT_HOST", "ftp://x"),
     ])
     def test_bad_values_are_invalid_config(self, name, value):
         """A malformed value names its variable instead of crashing."""
@@ -63,7 +68,7 @@ class TestLoadEnv:
 
     def test_reads_os_environ_by_default(self, monkeypatch):
         """With no mapping given, the real environment is used, at call time."""
-        monkeypatch.setenv("OLLAMA_MODEL", "late-model")
+        monkeypatch.setenv("ALT_MODEL", "late-model")
         assert load_env()["model"] == "late-model"
 
 

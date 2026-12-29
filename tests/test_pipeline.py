@@ -8,11 +8,11 @@ import pytest
 from alt_text_generator import __version__
 from alt_text_generator.cli import main
 from alt_text_generator.imaging import optional_decoder_exts
-from conftest import make_image
+from conftest import chat_reply, make_image
 
 OUTPUT_KEYS = {
     "success", "alt_text", "char_count", "max_chars", "over_limit", "complete", "warning",
-    "error", "error_code", "source_url", "source_type", "model", "version", "image", "ollama", "attempts",
+    "error", "error_code", "source_url", "source_type", "model", "version", "image", "metrics", "attempts",
     "effective_options", "timings_ms",
 }
 
@@ -44,7 +44,7 @@ def test_output_shape_is_stable(server):
     assert set(out) == OUTPUT_KEYS
     assert set(out["effective_options"]) == {
         "max_chars", "context", "attempts", "max_edge", "num_ctx", "num_predict",
-        "timeout", "fetch_timeout", "max_mb", "keep_alive", "host", "model",
+        "timeout", "fetch_timeout", "max_mb", "keep_alive", "provider", "host", "model",
         "block_private_urls", "block_local_files", "allow_unicode", "dry_run",
     }
     assert set(out["attempts"][0]) == {
@@ -67,7 +67,7 @@ def test_success(server):
     assert out["image"]["width"] == 500 and out["image"]["resized"] is True
     assert out["image"]["content_type"] == "image/jpeg"
     assert out["image"]["declared_ext"] == "jpg"
-    assert out["ollama"]["total_duration_ms"] == 2
+    assert out["metrics"]["total_duration_ms"] == 2
     assert {"download", "resize", "model", "total"} <= set(out["timings_ms"])
 
     (req,) = server.ollama_requests
@@ -141,7 +141,7 @@ def test_context_limit_warning(server):
     out = run(server, "/photo.jpg", "--attempts", "1")
     assert out["success"] is True
     assert out["complete"] is False
-    assert "context limit" in out["warning"]
+    assert "context or token limit" in out["warning"]
 
 
 def test_thinking_field_fallback(server):
@@ -405,3 +405,47 @@ def test_allow_unicode(server):
     assert out["alt_text"] == 'A barista\u2019s "flat white" \u2014 served in a caf\u00e9.'
     assert out["effective_options"]["allow_unicode"] is True
     assert "plain ASCII" not in server.ollama_requests[0]["prompt"]
+
+
+# ---------------------------------------------------------------- providers -----
+
+def run_openai(server, path, *flags):
+    """Run the pipeline on ``path`` with the fake server as the OpenAI-compatible API."""
+    return main([server.url(path), "--provider", "openai", "--host", server.url("/v1"),
+                 "--model", "vision-1", *flags])
+
+
+def test_openai_provider(server, monkeypatch):
+    """The OpenAI-compatible provider gets the image and the key from ``OPENAI_API_KEY``."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    server.openai_replies = [chat_reply("A red rectangle on a plain background")]
+    out = run_openai(server, "/photo.jpg")
+    assert (out["success"], out["alt_text"], out["model"]) == (
+        True, "A red rectangle on a plain background.", "vision-1")
+    assert out["effective_options"]["provider"] == "openai"
+    assert out["metrics"]["eval_count"] == 10
+    assert set(out["attempts"][0]) == {
+        "attempt", "kind", "chars", "fit", "done_reason", "eval_count", "total_duration_ms",
+    }
+    assert "sk-env" not in json.dumps(out)
+    assert server.openai_headers[0]["Authorization"] == "Bearer sk-env"
+    assert server.ollama_requests == []
+
+
+def test_openai_condense_is_text_only(server):
+    """Condense passes send plain text content, with no image."""
+    server.openai_replies = [chat_reply("A very long description of a red rectangle that goes on."),
+                             chat_reply("A red rectangle.")]
+    out = run_openai(server, "/photo.jpg", "--max-chars", "40")
+    assert out["alt_text"] == "A red rectangle."
+    first, second = server.openai_requests
+    assert isinstance(first["messages"][0]["content"], list)
+    assert isinstance(second["messages"][0]["content"], str)
+    assert first["max_tokens"] == 48
+
+
+def test_provider_config_checked_before_download(server):
+    """A provider without a model fails as ``invalid_config`` without fetching the image."""
+    out = main([server.url("/missing.jpg"), "--provider", "openai"])
+    assert out["error_code"] == "invalid_config"
+    assert out["source_type"] is None

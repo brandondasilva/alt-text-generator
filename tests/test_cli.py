@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import make_image
+from conftest import ENV_PREFIXES, make_image
 
 ROOT = Path(__file__).resolve().parent.parent
 # Run from tests/, not the repo root: there, `python -m alt_text_generator` would
@@ -22,9 +22,8 @@ ENTRY_POINTS = {
 
 
 def clean_env():
-    """Copy of the environment without ``ALT_*``/``OLLAMA_*`` overrides, with ./src importable."""
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("ALT_", "OLLAMA_"))}
+    """Copy of the environment without ``ENV_PREFIXES`` variables, with ./src importable."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(ENV_PREFIXES)}
     env["PYTHONPATH"] = str(ROOT / "src")
     return env
 
@@ -110,7 +109,8 @@ def test_bad_environment_still_prints_json():
 def test_help_names_environment_variables():
     """``--help`` documents the environment variable behind each option."""
     out = invoke(ENTRY_POINTS["module"], "--help").stdout
-    for name in ("OLLAMA_HOST", "ALT_MAX_MB", "ALT_BLOCK_PRIVATE_URLS", "ALT_EXIT_ZERO"):
+    for name in ("OLLAMA_HOST", "ALT_MAX_MB", "ALT_BLOCK_PRIVATE_URLS", "ALT_EXIT_ZERO",
+                 "ALT_PROVIDER", "ALT_API_KEY", "OPENAI_API_KEY"):
         assert name in out
 
 

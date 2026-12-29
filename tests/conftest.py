@@ -1,7 +1,8 @@
 """Shared test fixtures.
 
-Provides in-memory test images and a local HTTP server that plays both the image
-host and a fake Ollama, so no test touches the real network.
+Provides in-memory test images and a local HTTP server that plays the image
+host, a fake Ollama and a fake OpenAI-compatible API, so no test touches the
+real network.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from PIL import Image
+
+ENV_PREFIXES = ("ALT_", "OLLAMA_", "OPENAI_")
 
 
 def make_image(fmt: str = "JPEG", size=(64, 48), mode: str = "RGB", color=(200, 30, 30)) -> bytes:
@@ -39,9 +42,9 @@ def make_image(fmt: str = "JPEG", size=(64, 48), mode: str = "RGB", color=(200, 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    """Run every test without the developer's own ``ALT_*``/``OLLAMA_*`` settings."""
+    """Run every test without the developer's own ``ALT_*``/``OLLAMA_*``/``OPENAI_*`` settings."""
     for name in list(os.environ):
-        if name.startswith(("ALT_", "OLLAMA_")):
+        if name.startswith(ENV_PREFIXES):
             monkeypatch.delenv(name)
 
 
@@ -51,12 +54,31 @@ def jpeg_bytes() -> bytes:
     return make_image("JPEG")
 
 
-class FakeServer:
-    """Local HTTP server acting as both an image host and a fake Ollama.
+def chat_reply(text, finish_reason="stop", **extra):
+    """Build a fake OpenAI-compatible ``/chat/completions`` reply body.
 
-    GET requests are answered from ``routes``; any POST is treated as an Ollama
-    ``/api/generate`` call, recorded in ``ollama_requests`` and answered with the
-    next dict queued in ``ollama_replies`` (an empty reply once the queue runs out).
+    Args:
+        text: The message ``content``.
+        finish_reason: ``"stop"`` for a finished reply, ``"length"`` for a cut-off one.
+        **extra: Fields to add to the message, e.g. ``reasoning_content``.
+
+    Returns:
+        The reply dict, with token usage of 30 prompt and 10 completion tokens.
+    """
+    return {"choices": [{"index": 0, "finish_reason": finish_reason,
+                         "message": {"role": "assistant", "content": text, **extra}}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 10}}
+
+
+class FakeServer:
+    """Local HTTP server acting as an image host, a fake Ollama and a fake OpenAI API.
+
+    GET requests are answered from ``routes``. A POST to a path ending in
+    ``/chat/completions`` is an OpenAI-compatible call: recorded in
+    ``openai_requests`` (headers in ``openai_headers``) and answered with the
+    next dict in ``openai_replies``. Any other POST is an Ollama
+    ``/api/generate`` call, recorded in ``ollama_requests`` and answered from
+    ``ollama_replies``. Either queue gives an empty reply once it runs out.
     Use it as a context manager to start and stop the server thread.
 
     Attributes:
@@ -66,6 +88,12 @@ class FakeServer:
         ollama_requests: Every POST body received, in order.
         reject_think: Answer HTTP 400 to any request that sets ``think``, like
             Ollama builds that don't support the option.
+        openai_replies: Queue of JSON bodies for ``/chat/completions``.
+        openai_requests: Every ``/chat/completions`` body received, in order.
+        openai_headers: The request headers of each of those calls.
+        openai_refuse: Parameter names answered with HTTP 400 "Unsupported
+            parameter", like OpenAI's reasoning models do for ``max_tokens``.
+        openai_status: If set, every ``/chat/completions`` call gets this HTTP status.
     """
 
     def __init__(self):
@@ -74,6 +102,11 @@ class FakeServer:
         self.ollama_replies: list[dict] = []
         self.ollama_requests: list[dict] = []
         self.reject_think = False
+        self.openai_replies: list[dict] = []
+        self.openai_requests: list[dict] = []
+        self.openai_headers: list[dict] = []
+        self.openai_refuse: set[str] = set()
+        self.openai_status: int | None = None
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         # A short poll interval: shutdown() waits up to one interval, 0.5 s by default.
         self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.01},
@@ -111,22 +144,37 @@ class FakeServer:
                 self.wfile.write(body)
 
             def do_POST(self):
-                """Record the JSON body and answer with the next queued Ollama reply."""
+                """Record the JSON body and answer as Ollama or the OpenAI API, by path."""
                 length = int(self.headers.get("Content-Length", 0))
                 req = json.loads(self.rfile.read(length))
+                if self.path.endswith("/chat/completions"):
+                    self._openai(req)
+                    return
                 server_self.ollama_requests.append(req)
                 if server_self.reject_think and "think" in req:
-                    body = b'{"error":"invalid option: think"}'
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._json(400, {"error": "invalid option: think"})
                     return
-                reply = (server_self.ollama_replies.pop(0) if server_self.ollama_replies
-                         else {"response": "", "done_reason": "stop"})
-                body = json.dumps(reply).encode()
-                self.send_response(200)
+                self._json(200, server_self.ollama_replies.pop(0) if server_self.ollama_replies
+                           else {"response": "", "done_reason": "stop"})
+
+            def _openai(self, req):
+                """Answer one ``/chat/completions`` call."""
+                server_self.openai_requests.append(req)
+                server_self.openai_headers.append(dict(self.headers))
+                refused = next((p for p in sorted(server_self.openai_refuse) if p in req), None)
+                if server_self.openai_status:
+                    self._json(server_self.openai_status, {"error": {"message": "denied"}})
+                elif refused:
+                    self._json(400, {"error": {"message": f"Unsupported parameter: '{refused}' is not "
+                                                          "supported with this model."}})
+                else:
+                    self._json(200, server_self.openai_replies.pop(0) if server_self.openai_replies
+                               else chat_reply(""))
+
+            def _json(self, status, payload):
+                """Send ``payload`` as a JSON response with ``status``."""
+                body = json.dumps(payload).encode()
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
