@@ -42,6 +42,8 @@ class Settings:
         api_key: API key, sent as a bearer token. Hidden from ``repr``.
         target: ``"web"`` (default), ``"social"``, or ``"both"`` for one of each.
         max_chars: Character budget; ``0`` means no limit.
+        max_chars_web: The web description's own budget, overriding ``max_chars``.
+        max_chars_social: The social description's own budget, overriding ``max_chars``.
         context: A hint about the image, e.g. ``"concert photography"``.
         allow_unicode: Keep accents, other scripts and typographic punctuation
             instead of converting to plain ASCII.
@@ -64,6 +66,8 @@ class Settings:
     api_key: str | None = dataclasses.field(default=None, repr=False)
     target: str | None = None
     max_chars: int | None = None
+    max_chars_web: int | None = None
+    max_chars_social: int | None = None
     context: str | None = None
     allow_unicode: bool | None = None
     attempts: int | None = None

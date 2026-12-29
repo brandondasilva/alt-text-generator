@@ -14,6 +14,8 @@ Environment (all optional):
     ALT_NUM_PREDICT         unset (no limit, or a cap derived from ALT_MAX_CHARS)
     ALT_TARGET              web   (web, social, or both for one description of each)
     ALT_MAX_CHARS           0     (0 = no limit)
+    ALT_MAX_CHARS_WEB       unset (the web description's own limit; overrides ALT_MAX_CHARS)
+    ALT_MAX_CHARS_SOCIAL    unset (the social description's own limit; overrides ALT_MAX_CHARS)
     ALT_ATTEMPTS            3     (1 generate + up to 2 condense passes)
     ALT_TIMEOUT             300   (seconds, per model call)
     ALT_FETCH_TIMEOUT       60    (seconds, for downloading an image URL)
@@ -68,6 +70,8 @@ DEFAULTS = {
     "num_predict": None,
     "target": DEFAULT_TARGET,
     "max_chars": 0,
+    "max_chars_web": None,
+    "max_chars_social": None,
     "attempts": 3,
     "timeout": 300.0,
     "fetch_timeout": 60.0,
@@ -90,6 +94,8 @@ ENV_VARS = {
     "num_predict": "ALT_NUM_PREDICT",
     "target": "ALT_TARGET",
     "max_chars": "ALT_MAX_CHARS",
+    "max_chars_web": "ALT_MAX_CHARS_WEB",
+    "max_chars_social": "ALT_MAX_CHARS_SOCIAL",
     "attempts": "ALT_ATTEMPTS",
     "timeout": "ALT_TIMEOUT",
     "fetch_timeout": "ALT_FETCH_TIMEOUT",
@@ -177,6 +183,8 @@ def load_env(environ: Mapping[str, str] | None = None) -> dict:
         "num_ctx": number("num_ctx", int, 1024),
         "num_predict": num_predict,
         "max_chars": number("max_chars", int, 0),
+        "max_chars_web": number("max_chars_web", int, 0),
+        "max_chars_social": number("max_chars_social", int, 0),
         "attempts": number("attempts", int, 1),
         "timeout": number("timeout", float, 5.0),
         "fetch_timeout": number("fetch_timeout", float, 1.0),

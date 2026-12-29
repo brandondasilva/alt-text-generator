@@ -15,6 +15,7 @@ Usage:
     alt-text "https://example.com/photo.jpg"
     alt-text "https://example.com/photo.jpg" --max-chars 125
     alt-text "https://example.com/photo.jpg" --target both
+    alt-text "https://example.com/photo.jpg" --target both --max-chars-web 125 --max-chars-social 400
     alt-text ~/Pictures/photo.jpg
     alt-text "file:///home/me/Pictures/photo.jpg"
     alt-text "data:image/png;base64,iVBORw0KGgo..."
@@ -92,6 +93,12 @@ def parse_args(argv):
     text.add_argument("--max-chars", type=int, default=None,
                       help="0 = no limit; >0 = the model must produce text that fits, never cut "
                            "afterwards (env ALT_MAX_CHARS, default 0)")
+    text.add_argument("--max-chars-web", type=int, default=None,
+                      help="limit for the web description only, overriding --max-chars; 0 = no limit "
+                           "(env ALT_MAX_CHARS_WEB)")
+    text.add_argument("--max-chars-social", type=int, default=None,
+                      help="limit for the social description only, overriding --max-chars; 0 = no limit "
+                           "(env ALT_MAX_CHARS_SOCIAL)")
     text.add_argument("--context", default=None, help="optional hint, e.g. 'concert photography'")
     text.add_argument("--allow-unicode", action="store_true", default=None,
                       help="keep accents, other scripts and typographic punctuation; by default the "

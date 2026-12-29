@@ -19,7 +19,7 @@ from ._version import __version__
 from .config import load_env, mb_to_bytes
 from .errors import ImageError, log
 from .imaging import prepare_image, sniff_image
-from .options import apply_options, parse_input, read_payload
+from .options import apply_options, limit_for, parse_input, read_payload
 from .prompts import CONDENSE_TEMPLATE, _charset_rule, _limit_tokens, build_prompt, clean_text, targets_for
 from .providers import ModelReply, ModelRequest, Provider, get_provider
 from .sources import (
@@ -174,22 +174,19 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
         source_raw, env = prepare()
         provider = make_provider(args)
 
-        # no explicit token cap: unlimited, or derived from the character budget
-        if args.num_predict is not None:
-            num_predict = args.num_predict
-        else:
-            num_predict = _limit_tokens(args.max_chars) if args.max_chars else -1
-
+        targets = targets_for(args.target)
         output["model"] = args.model
-        output["max_chars"] = args.max_chars or None
+        output["max_chars"] = limit_for(args, targets[0]) or None
         output["effective_options"] = {
             "target": args.target,
             "max_chars": args.max_chars or None,
+            "max_chars_web": args.max_chars_web,
+            "max_chars_social": args.max_chars_social,
             "context": args.context or None,
             "attempts": args.attempts,
             "max_edge": args.max_edge,
             "num_ctx": args.num_ctx,
-            "num_predict": num_predict,
+            "num_predict": _token_cap(args, limit_for(args, targets[0])),
             "timeout": args.timeout,
             "fetch_timeout": args.fetch_timeout,
             "max_mb": args.max_mb,
@@ -246,8 +243,8 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
         image_b64 = base64.b64encode(prepared).decode("ascii")
         model_started = time.perf_counter()
         try:
-            for target in targets_for(args.target):
-                output["variants"][target] = _describe(provider, target, args, image_b64, num_predict, output)
+            for target in targets:
+                output["variants"][target] = _describe(provider, target, args, image_b64, output)
         finally:
             output["timings_ms"]["model"] = round((time.perf_counter() - model_started) * 1000)
 
@@ -274,11 +271,27 @@ def _run(args, prepare: Callable[[], tuple]) -> dict:
     return output
 
 
-def _describe(provider: Provider, target: str, args, image_b64: str, num_predict: int,
-              output: dict) -> dict:
+def _token_cap(args, limit: int) -> int:
+    """Return the generation token cap for a target with character limit ``limit``.
+
+    Args:
+        args: A resolved namespace.
+        limit: The target's character limit, or ``0`` for none.
+
+    Returns:
+        ``num_predict`` if set explicitly; otherwise a cap derived from
+        ``limit``, or ``-1`` (no cap) when there is no limit.
+    """
+    if args.num_predict is not None:
+        return args.num_predict
+    return _limit_tokens(limit) if limit else -1
+
+
+def _describe(provider: Provider, target: str, args, image_b64: str, output: dict) -> dict:
     """Generate the description for one target, condensing it until it fits.
 
-    When ``max_chars`` is set and a description overshoots, it is fed back for
+    The target's character limit comes from ``options.limit_for``. When it is
+    set and a description overshoots, it is fed back for
     text-only condense passes, up to ``args.attempts`` model calls for this
     target. With no limit, a reply cut off by the context window is retried with
     the window doubled (providers that can't set the window simply retry). The
@@ -289,20 +302,20 @@ def _describe(provider: Provider, target: str, args, image_b64: str, num_predict
         target: A key of ``prompts.TARGETS``.
         args: The resolved namespace.
         image_b64: The prepared image, base64-encoded.
-        num_predict: The token cap for each call; ``-1`` means none.
         output: The result being built. Each call appends an entry to its
             ``attempts`` and replaces its ``metrics``.
 
     Returns:
-        The variant: ``alt_text``, ``char_count``, ``over_limit``, ``complete``
-        and ``warning``.
+        The variant: ``alt_text``, ``char_count``, ``max_chars`` (the limit
+        used, or ``None``), ``over_limit``, ``complete`` and ``warning``.
 
     Raises:
         ImageError: ``empty_response`` if no call produced usable text, or
             whatever the provider raises.
     """
-    prompt = build_prompt(target, max_chars=args.max_chars, allow_unicode=args.allow_unicode,
-                          context=args.context)
+    limit = limit_for(args, target)
+    num_predict = _token_cap(args, limit)
+    prompt = build_prompt(target, max_chars=limit, allow_unicode=args.allow_unicode, context=args.context)
     charset_rule = _charset_rule(args.allow_unicode)
     num_ctx = args.num_ctx
     text, metrics = "", {}
@@ -312,11 +325,9 @@ def _describe(provider: Provider, target: str, args, image_b64: str, num_predict
         fresh = attempt == 1
         if fresh:
             request = ModelRequest(prompt, image_b64, num_predict, 0.2, num_ctx)
-        elif args.max_chars:
+        elif limit:
             # text-only rewrite of our own draft - no image, no vision prefill cost
-            condense = CONDENSE_TEMPLATE.format(
-                max_chars=args.max_chars, charset_rule=charset_rule, draft=text
-            )
+            condense = CONDENSE_TEMPLATE.format(max_chars=limit, charset_rule=charset_rule, draft=text)
             request = ModelRequest(condense, None, num_predict, 0.15, max(2048, num_ctx))
         else:
             # no limit set: the only stop can be the context window, so widen it
@@ -326,7 +337,7 @@ def _describe(provider: Provider, target: str, args, image_b64: str, num_predict
         reply = provider.generate(request)
         metrics = _metrics(reply, request)
         candidate = clean_text(reply.text, allow_unicode=args.allow_unicode)
-        fits = not args.max_chars or len(candidate) <= args.max_chars
+        fits = not limit or len(candidate) <= limit
         finished = metrics["done_reason"] != "length"
         metrics.update({
             "attempt": attempt,
@@ -355,15 +366,16 @@ def _describe(provider: Provider, target: str, args, image_b64: str, num_predict
     variant = {
         "alt_text": text,
         "char_count": len(text),
-        "over_limit": bool(args.max_chars) and len(text) > args.max_chars,
+        "max_chars": limit or None,
+        "over_limit": bool(limit) and len(text) > limit,
         "complete": metrics["done_reason"] != "length",
         "warning": None,
     }
     if variant["over_limit"]:
         used = sum(1 for a in output["attempts"] if a["target"] == target)
         variant["warning"] = (
-            f"model did not fit the {args.max_chars}-char budget after {used} attempt(s); "
-            f"returned the full {len(text)} chars untruncated - raise --attempts or loosen --max-chars"
+            f"model did not fit the {limit}-char budget after {used} attempt(s); "
+            f"returned the full {len(text)} chars untruncated - raise --attempts or loosen the limit"
         )
     elif not variant["complete"]:
         variant["warning"] = (

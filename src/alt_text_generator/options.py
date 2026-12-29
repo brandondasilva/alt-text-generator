@@ -9,6 +9,8 @@ Attributes:
     OPTION_SPEC: Options a JSON payload may set, mapped to
         ``(argparse attribute, type caster, minimum)``. A minimum of ``None``
         means the value is not clamped. Minimums also apply to CLI flags.
+    CHAR_LIMITS: The character-limit options, for which ``0`` or a boolean in
+        a payload means "no limit".
     LOCKED_WHEN_BLOCKING: Options a payload may not set while private URLs are
         blocked, because they would let the payload choose where requests go.
         The same options are refused whenever an API key is configured, so a
@@ -190,23 +192,43 @@ target_name.expected = "one of " + ", ".join(TARGET_CHOICES)   # for the "must b
 
 # key -> (argparse attribute, caster, minimum). minimum=None means no clamping.
 OPTION_SPEC = {
-    "provider":      ("provider",      provider_name, None),
-    "target":        ("target",        target_name,   None),
-    "max_chars":     ("max_chars",     int,   0),
-    "attempts":      ("attempts",      int,   1),
-    "max_edge":      ("max_edge",      int,   64),
-    "num_ctx":       ("num_ctx",       int,   1024),
-    "timeout":       ("timeout",       float, 5),
-    "fetch_timeout": ("fetch_timeout", float, 1),
-    "max_mb":        ("max_mb",        float, 0.1),
-    "model":         ("model",         str,   None),
-    "host":          ("host",          str,   None),
-    "keep_alive":    ("keep_alive",    str,   None),
-    "num_predict":   ("num_predict",   int,   None),
-    "allow_unicode": ("allow_unicode", boolean, None),
+    "provider":         ("provider",         provider_name, None),
+    "target":           ("target",           target_name,   None),
+    "max_chars":        ("max_chars",        int,           0),
+    "max_chars_web":    ("max_chars_web",    int,           0),
+    "max_chars_social": ("max_chars_social", int,           0),
+    "attempts":         ("attempts",         int,           1),
+    "max_edge":         ("max_edge",         int,           64),
+    "num_ctx":          ("num_ctx",          int,           1024),
+    "timeout":          ("timeout",          float,         5),
+    "fetch_timeout":    ("fetch_timeout",    float,         1),
+    "max_mb":           ("max_mb",           float,         0.1),
+    "model":            ("model",            str,           None),
+    "host":             ("host",             str,           None),
+    "keep_alive":       ("keep_alive",       str,           None),
+    "num_predict":      ("num_predict",      int,           None),
+    "allow_unicode":    ("allow_unicode",    boolean,       None),
 }
 
 LOCKED_WHEN_BLOCKING = frozenset({"host", "provider"})
+CHAR_LIMITS = frozenset({"max_chars", "max_chars_web", "max_chars_social"})
+
+
+def limit_for(args, target: str) -> int:
+    """Return the character limit for one target.
+
+    The target's own limit (``max_chars_web`` or ``max_chars_social``) wins when
+    set, including ``0`` for "no limit"; otherwise ``max_chars`` applies.
+
+    Args:
+        args: A resolved namespace.
+        target: A key of ``prompts.TARGETS``.
+
+    Returns:
+        The limit in characters, or ``0`` for none.
+    """
+    own = getattr(args, f"max_chars_{target}", None)
+    return args.max_chars if own is None else own
 
 
 def apply_options(args, opts: dict, env: dict) -> None:
@@ -219,8 +241,10 @@ def apply_options(args, opts: dict, env: dict) -> None:
     Values are cast to the option's type and raised to its minimum
     (``OPTION_SPEC``), whichever layer they came from. A negative
     ``num_predict`` becomes ``-1`` (unlimited); ``None`` means "derive it from
-    ``max_chars``". A ``max_chars`` of ``0``, ``"0"`` or any boolean in the
-    payload means "no limit". A payload can turn ``dry_run`` on but never off.
+    ``max_chars``". A ``max_chars`` (or per-target ``max_chars_web`` /
+    ``max_chars_social``) of ``0``, ``"0"`` or any boolean in the payload means
+    "no limit"; a per-target limit left unset follows ``max_chars`` (see
+    ``limit_for``). A payload can turn ``dry_run`` on but never off.
     Once the provider is known, the host, model and API key are completed
     from its defaults (see ``resolve_connection``). Afterwards,
     ``args.max_bytes`` holds the size cap in bytes.
@@ -258,8 +282,9 @@ def apply_options(args, opts: dict, env: dict) -> None:
             )
 
         value = opts[key]
-        if attr == "max_chars" and (isinstance(value, bool) or value in (0, "0")):
-            args.max_chars = 0                   # explicit "no limit" for this request
+        if attr in CHAR_LIMITS and (isinstance(value, bool) or value in (0, "0")):
+            setattr(args, attr, 0)               # explicit "no limit" for this request
+            from_payload.add(key)
             continue
         try:
             converted = caster(value)
@@ -284,7 +309,7 @@ def apply_options(args, opts: dict, env: dict) -> None:
     # minimums apply to every layer, CLI flags included
     for attr, _, minimum in OPTION_SPEC.values():
         value = getattr(args, attr)
-        if minimum is not None and value < minimum:
+        if minimum is not None and value is not None and value < minimum:
             setattr(args, attr, minimum)
     if args.num_predict is not None and args.num_predict < 0:
         args.num_predict = -1
