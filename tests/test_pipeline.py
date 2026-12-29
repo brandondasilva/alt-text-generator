@@ -45,12 +45,14 @@ def test_output_shape_is_stable(server):
     out = run(server, "/photo.jpg")
     assert set(out) == OUTPUT_KEYS
     assert set(out["effective_options"]) == {
-        "target", "max_chars", "context", "attempts", "max_edge", "num_ctx", "num_predict",
+        "target", "max_chars", "max_chars_web", "max_chars_social",
+        "context", "attempts", "max_edge", "num_ctx", "num_predict",
         "timeout", "fetch_timeout", "max_mb", "keep_alive", "provider", "host", "model",
         "block_private_urls", "block_local_files", "allow_unicode", "dry_run",
     }
     assert set(out["attempts"][0]) == ATTEMPT_KEYS
-    assert set(out["variants"]["web"]) == {"alt_text", "char_count", "over_limit", "complete", "warning"}
+    assert set(out["variants"]["web"]) == {
+        "alt_text", "char_count", "max_chars", "over_limit", "complete", "warning"}
     assert out["version"] == __version__
 
 
@@ -79,7 +81,8 @@ def test_success(server):
     assert "one or two concise, complete sentences" in req["prompt"]    # the web preset
     assert out["effective_options"]["target"] == "web"
     assert out["variants"] == {"web": {"alt_text": out["alt_text"], "char_count": out["char_count"],
-                                       "over_limit": False, "complete": True, "warning": None}}
+                                       "max_chars": None, "over_limit": False, "complete": True,
+                                       "warning": None}}
 
 
 def test_context_hint_in_prompt(server):
@@ -517,3 +520,43 @@ def test_target_from_payload_and_env(server, monkeypatch, how):
 def test_dry_run_has_no_variants(server):
     """A dry run calls no model, so there are no variants."""
     assert run(server, "/photo.jpg", "--dry-run", "--target", "both")["variants"] == {}
+
+
+def test_per_target_limits(server):
+    """With ``both``, each target can have its own limit, prompt budget and token cap."""
+    server.ollama_replies = [reply("A dog in a hat."), reply("A grinning dog wears a paper party hat.")]
+    out = run(server, "/photo.jpg", "--target", "both", "--max-chars-web", "60", "--max-chars-social", "300")
+    web, social = server.ollama_requests
+    assert "60 characters or fewer" in web["prompt"] and web["options"]["num_predict"] == 48   # the floor
+    assert "300 characters or fewer" in social["prompt"] and social["options"]["num_predict"] == 116
+    assert (out["variants"]["web"]["max_chars"], out["variants"]["social"]["max_chars"]) == (60, 300)
+    assert out["max_chars"] == 60                                     # the headline (web) limit
+
+
+def test_per_target_limit_overrides_shared_one(server):
+    """A target's own limit beats ``--max-chars``, and ``0`` lifts the limit for that target only."""
+    server.ollama_replies = [reply("A dog."), reply("A dog in a hat.")]
+    out = run(server, "/photo.jpg", "--target", "both", "--max-chars", "100", "--max-chars-social", "0")
+    web, social = server.ollama_requests
+    assert "100 characters or fewer" in web["prompt"]
+    assert "characters or fewer" not in social["prompt"] and "two to four" in social["prompt"]
+    assert social["options"]["num_predict"] == -1
+    assert (out["variants"]["web"]["max_chars"], out["variants"]["social"]["max_chars"]) == (100, None)
+
+
+def test_per_target_limit_with_single_target(server, monkeypatch):
+    """A target's own limit also applies when it is the only target, here from the environment."""
+    monkeypatch.setenv("ALT_MAX_CHARS_SOCIAL", "250")
+    server.ollama_replies = [reply("A dog.")]
+    out = run(server, "/photo.jpg", "--target", "social", "--max-chars", "80")
+    assert "250 characters or fewer" in server.ollama_requests[0]["prompt"]
+    assert (out["max_chars"], out["effective_options"]["max_chars_social"]) == (250, 250)
+
+
+def test_per_target_condense_uses_its_own_limit(server):
+    """An over-long social draft is condensed to the social limit, not the web one."""
+    long = "A grinning dog wears a paper party hat while friends cheer around a table of cake."
+    server.ollama_replies = [reply("A dog."), reply(long), reply("A grinning dog in a party hat.")]
+    out = run(server, "/photo.jpg", "--target", "both", "--max-chars-web", "40", "--max-chars-social", "60")
+    assert "60 characters or fewer" in server.ollama_requests[2]["prompt"]
+    assert out["variants"]["social"]["alt_text"] == "A grinning dog in a party hat."

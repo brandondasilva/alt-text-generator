@@ -125,6 +125,14 @@ def test_target_setting(server, photo):
     assert result["variants"]["social"]["alt_text"] == "A bright red square."
 
 
+def test_per_target_limit_settings(server, photo):
+    """``max_chars_web`` and ``max_chars_social`` set each target's budget."""
+    server.ollama_replies = [{"response": "A square.", "done_reason": "stop"},
+                             {"response": "A bright red square.", "done_reason": "stop"}]
+    result = generate_alt_text(photo, ollama(server, target="both"), max_chars_web=50, max_chars_social=200)
+    assert {t: v["max_chars"] for t, v in result["variants"].items()} == {"web": 50, "social": 200}
+
+
 def test_api_key_hidden_from_settings_repr():
     """The API key never shows up in a printed ``Settings``."""
     assert "sk-secret" not in repr(Settings(api_key="sk-secret"))

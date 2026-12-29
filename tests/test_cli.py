@@ -110,7 +110,8 @@ def test_help_names_environment_variables():
     """``--help`` documents the environment variable behind each option."""
     out = invoke(ENTRY_POINTS["module"], "--help").stdout
     for name in ("OLLAMA_HOST", "ALT_MAX_MB", "ALT_BLOCK_PRIVATE_URLS", "ALT_EXIT_ZERO",
-                 "ALT_PROVIDER", "ALT_API_KEY", "OPENAI_API_KEY", "ALT_TARGET"):
+                 "ALT_PROVIDER", "ALT_API_KEY", "OPENAI_API_KEY", "ALT_TARGET",
+                 "ALT_MAX_CHARS_WEB", "ALT_MAX_CHARS_SOCIAL"):
         assert name in out
 
 

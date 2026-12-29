@@ -8,7 +8,13 @@ import pytest
 from alt_text_generator.cli import parse_args
 from alt_text_generator.config import DEFAULTS, load_env
 from alt_text_generator.errors import ImageError
-from alt_text_generator.options import STDIN_SLACK_BYTES, apply_options, parse_input, read_payload
+from alt_text_generator.options import (
+    STDIN_SLACK_BYTES,
+    apply_options,
+    limit_for,
+    parse_input,
+    read_payload,
+)
 from alt_text_generator.providers import OllamaProvider
 from conftest import make_image
 
@@ -155,6 +161,21 @@ class TestApplyOptions:
         assert resolved(["--target", "social"], {"target": "both"}).target == "social"
         with pytest.raises(ImageError, match="target must be one of web, social, both"):
             resolved([], {"target": "print"})
+
+    def test_per_target_limits(self):
+        """Per-target limits are unset by default, follow the usual precedence, and accept 0 or false."""
+        a = resolved([], {})
+        assert (a.max_chars_web, a.max_chars_social) == (None, None)
+        a = resolved(["--max-chars-web", "90"], {"max_chars_web": 50, "max_chars_social": "300"},
+                     {"ALT_MAX_CHARS_SOCIAL": "200"})
+        assert (a.max_chars_web, a.max_chars_social) == (90, 300)
+        assert resolved([], {"max_chars_social": False}).max_chars_social == 0
+        assert resolved(["--max-chars-web", "-4"], {}).max_chars_web == 0
+
+    def test_limit_for(self):
+        """A target's own limit wins, 0 included; unset, it follows ``max_chars``."""
+        a = resolved(["--max-chars", "100", "--max-chars-social", "0"], {})
+        assert (limit_for(a, "web"), limit_for(a, "social")) == (100, 0)
 
     def test_payload_dry_run(self):
         """Only a literal ``true`` in the payload turns on dry run."""

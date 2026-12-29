@@ -21,7 +21,7 @@ class TestLoadEnv:
         """An empty environment gives the built-in defaults."""
         env = load_env({})
         for key in ("provider", "target", "host", "model", "api_key", "keep_alive", "num_ctx", "num_predict",
-                    "max_chars", "attempts",
+                    "max_chars", "max_chars_web", "max_chars_social", "attempts",
                     "timeout", "fetch_timeout", "max_mb", "max_edge", "block_private_urls",
                     "block_local_files", "exit_zero", "allow_unicode"):
             assert env[key] == DEFAULTS[key], key
@@ -56,7 +56,8 @@ class TestLoadEnv:
         assert (env["attempts"], env["num_ctx"], env["max_edge"], env["max_chars"]) == (1, 1024, 64, 0)
 
     @pytest.mark.parametrize("name, value", [
-        ("ALT_TIMEOUT", "abc"), ("ALT_NUM_CTX", "8k"), ("ALT_NUM_PREDICT", "1.5"),
+        ("ALT_TIMEOUT", "abc"), ("ALT_NUM_CTX", "8k"), ("ALT_MAX_CHARS_WEB", "short"),
+        ("ALT_NUM_PREDICT", "1.5"),
         ("ALT_BLOCK_LOCAL_FILES", "maybe"), ("ALT_HOST", "ftp://x"), ("ALT_TARGET", "print"),
     ])
     def test_bad_values_are_invalid_config(self, name, value):
